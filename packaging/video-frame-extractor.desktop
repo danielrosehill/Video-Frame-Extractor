@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Video Frame Extractor
+Comment=Scrub a video frame by frame, magnify, and save frames
+Exec=video-frame-extractor %f
+Icon=camera-photo
+Terminal=false
+Categories=AudioVideo;Video;Graphics;
+MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-msvideo;

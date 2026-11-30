@@ -1,0 +1,28 @@
+[project]
+name = "video-frame-extractor"
+version = "1.0"
+description = "Desktop GUI to scrub a video frame by frame, magnify, and extract single frames or batches with a hashed manifest"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.5",
+    "opencv-python-headless>=4.8",
+    "numpy>=1.24",
+]
+
+[project.scripts]
+frame-extract = "video_frame_extractor.cli:main"
+
+[project.gui-scripts]
+video-frame-extractor = "video_frame_extractor.gui:run"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

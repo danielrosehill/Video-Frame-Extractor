@@ -1,0 +1,87 @@
+# Video Frame Extractor
+
+A small Linux desktop app that does one job: **open a video, step through it frame by frame, look closely, and save frames**, one at a time or in batches. Every save records which frame it came from in a `manifest.json` that also holds SHA-256 hashes of the source and of each output, so you can show where each still came from.
+
+Uses: pulling evidence stills from footage, picking a YouTube thumbnail, grabbing reference frames, without opening a full video editor.
+
+![screenshot](docs/screenshot.png)
+
+## Features
+
+- **Scrub** with the slider, or step exactly: ±1 frame, ±1 s, ±10 s. Type a frame number or a time to jump there.
+- **Zoom and pan**: mouse wheel zooms around the cursor, drag to pan, **Fit** / **1:1** buttons.
+- **Magnifier** (M): a loupe that follows the cursor and shows source pixels unsmoothed. Shift+wheel changes its magnification (1.5×–32×).
+- **Save frame** (S): writes the current frame at full source resolution (PNG by default, also JPG or TIFF).
+- **Batch extract**, optionally limited to a frame range:
+  - every Nth frame
+  - one frame every N seconds
+  - N frames spaced evenly
+  - N random frames (the seed is recorded so the same set can be pulled again)
+- **Manifest**: `manifest.json` in each output folder (schema in [docs/manifest.md](docs/manifest.md)).
+- Portrait phone videos display upright (the rotation tag is applied).
+- Drag a video onto the window to open it.
+- `frame-extract` CLI that uses the same code and writes the same manifest.
+
+## Install / run
+
+Needs [uv](https://docs.astral.sh/uv/). The Qt and OpenCV wheels include their own codecs, including HEVC.
+
+```bash
+git clone https://github.com/danielrosehill/Video-Frame-Extractor
+cd Video-Frame-Extractor
+uv run video-frame-extractor [VIDEO] [--out DIR] [--at 00:30 | --at f750]
+```
+
+To install it as a command, with a menu entry:
+
+```bash
+uv tool install .
+cp packaging/video-frame-extractor.desktop ~/.local/share/applications/
+```
+
+### Keys
+
+| Key | Action |
+|---|---|
+| ← / → (or , / .) | previous / next frame |
+| Shift+← / → | −/+ 1 second |
+| Ctrl+← / → | −/+ 10 seconds |
+| Home / End | first / last frame |
+| S | save current frame |
+| M | toggle magnifier (Shift+wheel: magnification) |
+| F / 1 | fit / 100% zoom |
+| Ctrl+O | open |
+
+The Time box accepts `HH:MM:SS.mmm`, `MM:SS`, plain seconds, or `f<frame>`.
+
+## Output
+
+By default frames go next to the video in `<stem>_frames/<mode>/` (`manual/` for single saves). **Output folder…** changes this: single saves go into the chosen folder itself and batches into `<folder>/<mode>/`. File names carry the frame number and timecode: `clip_f0000856_t00-00-30.015.png`.
+
+## CLI
+
+```bash
+uv run frame-extract info VIDEO
+uv run frame-extract at VIDEO --time 1:18.5 [--out DIR] [--format png]
+uv run frame-extract at VIDEO --frame 856
+uv run frame-extract batch VIDEO --mode every_n_seconds --value 3 [--start F --end F] [--out DIR]
+uv run frame-extract batch VIDEO --mode random --value 20 --seed 7
+```
+
+Output is JSON.
+
+## Accuracy
+
+- Decoding uses OpenCV's FFmpeg backend. Moving forward up to 300 frames decodes each frame in turn, so stepping is exact. Longer or backward jumps seek. Tests check that seeks land on the right frame for constant-frame-rate H.264 (including backward seeks across keyframes).
+- **Variable frame rate** (common in phone video): frame numbers and timestamps are worked out from the *average* fps, so a seek or a `timestamp_s` can be a few frames away from the container's real timestamps. If a frame's exact presentation time matters as evidence, step to it with ±1 frame and check against `ffprobe -show_frames`. A PTS-exact index is in [IDEAS.md](IDEAS.md).
+- Saved frames are the decoded pixels written losslessly (PNG/TIFF), with nothing resized or filtered. JPG is quality 95.
+
+## Development
+
+```bash
+uv run pytest
+```
+
+Ideas for later (AI-assisted object-triggered extraction, sharpness scoring, finding the sharpest still): [IDEAS.md](IDEAS.md).
+
+License: MIT.
