@@ -9,11 +9,12 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QDesktopServices,
+    QIcon,
     QImage,
     QKeySequence,
     QPainter,
@@ -47,11 +48,12 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from . import __version__, core, demo
+from . import __version__, core, demo, recent
 
 VIDEO_FILTER = "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mts *.ts *.wmv *.flv *.3gp);;All files (*)"
 ACCENT = QColor(255, 204, 0)
@@ -367,6 +369,7 @@ class MainWindow(QMainWindow):
         self._pending: int | None = None
         self._thread: QThread | None = None
         self._worker: BatchWorker | None = None
+        self._frame: np.ndarray | None = None  # BGR frame on screen, for the recent-clip thumbnail
 
         self.view = FrameView()
         self.view.zoomChanged.connect(self._show_zoom)
@@ -412,7 +415,8 @@ class MainWindow(QMainWindow):
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._welcome_page())
+        self.welcome = self._welcome_page()
+        self.stack.addWidget(self.welcome)
         self.stack.addWidget(self.view)
         ll.addWidget(self.stack, 1)
         ll.addWidget(self.slider)
@@ -595,13 +599,58 @@ class MainWindow(QMainWindow):
             lay.addWidget(w)
         lay.addLayout(row)
         lay.addWidget(portrait)
+        lay.addSpacing(24)
+        self.recent_row = QHBoxLayout()
+        lay.addLayout(self.recent_row)
         lay.addStretch()
+        self._refresh_recent()
         return page
+
+    def _recent_card(self, title: str, entry: recent.Entry, slot) -> QToolButton:
+        """A clickable thumbnail card for the home page ("Open last clip")."""
+        b = QToolButton()
+        b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        b.setIconSize(QSize(240, 135))
+        b.setAutoRaise(False)
+        if entry.thumb and Path(entry.thumb).is_file():
+            b.setIcon(QIcon(QPixmap(entry.thumb)))
+        detail = f"frame {entry.position}" if entry.position else ""
+        b.setText(f"{title}\n{entry.name}" + (f"\n{detail}" if detail else ""))
+        b.setToolTip(entry.path)
+        b.clicked.connect(slot)
+        return b
+
+    def _refresh_recent(self):
+        """Rebuild the File ▸ Open Recent Clip menu and the home page's last-clip card."""
+        while self.recent_row.count():
+            item = self.recent_row.takeAt(0)
+            if item.widget():
+                item.widget().setParent(None)
+        self.recent_row.addStretch()
+        clip = recent.last("clips")
+        if clip:
+            self.recent_row.addWidget(self._recent_card("Open last clip", clip, lambda: self.open_recent_clip(clip.path)))
+        # Projects (sprint T-11) add their "Open last project" card here, beside the clip card.
+        self.recent_row.addStretch()
+        if hasattr(self, "recent_menu"):
+            self.recent_menu.clear()
+            items = recent.entries("clips")
+            for i, e in enumerate(items, 1):
+                a = self.recent_menu.addAction(f"&{i}  {e.name}", lambda p=e.path: self.open_recent_clip(p))
+                a.setToolTip(e.path)
+            if items:
+                self.recent_menu.addSeparator()
+                self.recent_menu.addAction("Clear list", self._clear_recent_clips)
+            self.recent_menu.setEnabled(bool(items))
 
     def _build_menus(self):
         mb = self.menuBar()
         f = mb.addMenu("&File")
+        f.addAction("&Home", self.go_home, QKeySequence("Ctrl+H"))
+        f.addSeparator()
         f.addAction("&Open video…", self.open_dialog)
+        self.recent_menu = f.addMenu("Open &Recent Clip")
+        self.recent_menu.setToolTipsVisible(True)
         f.addSeparator()
         f.addAction("&Quit", self.close)
         h = mb.addMenu("&Help")
@@ -609,6 +658,41 @@ class MainWindow(QMainWindow):
         h.addAction("Open demo clip (&portrait)", lambda: self.open_demo("portrait"))
         h.addSeparator()
         h.addAction("&About", self.show_about)
+        self._refresh_recent()
+
+    def go_home(self):
+        """Back to the home page; the clip stays loaded underneath."""
+        self._remember_clip()
+        self._refresh_recent()
+        self.stack.setCurrentWidget(self.welcome)
+
+    def open_recent_clip(self, path: str):
+        """Open a recent clip and resume at the frame it was left on."""
+        if not Path(path).exists():
+            QMessageBox.warning(self, "Clip not found", f"{path}\nno longer exists.")
+            self._refresh_recent()
+            return
+        if self.source and self.source.path.resolve() == Path(path).resolve():
+            self.stack.setCurrentWidget(self.view)
+            return
+        entry = recent.get("clips", path)
+        self.load(path)
+        if entry and self.source:
+            self.goto(entry.position)
+
+    def _clear_recent_clips(self):
+        recent.clear("clips")
+        self._refresh_recent()
+
+    def _remember_clip(self):
+        """Record the open clip in the recent list with its position and a thumbnail of the frame on screen."""
+        if not self.source:
+            return
+        try:
+            thumb = recent.write_thumb(self.source.path, self._frame) if self._frame is not None else None
+            recent.touch("clips", self.source.path, position=max(self.index, 0), thumb=thumb)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not update recent clips: {exc}", 4000)
 
     def open_demo(self, kind: str = "landscape"):
         path = demo.find(kind)
@@ -653,8 +737,10 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Cannot open", str(exc))
             return
         if self.source:
+            self._remember_clip()
             self.source.close()
         self.source = src
+        self._frame = None
         info = src.info
         last = max(info.frame_count - 1, 0)
         for w in (self.slider, self.frame_spin, self.start_spin, self.end_spin):
@@ -675,6 +761,11 @@ class MainWindow(QMainWindow):
         self._aspect_changed(self.aspect_combo.currentText())
         self._update_out_label()
         self._update_count()
+        if recent.get("clips", src.path) is None:
+            self._remember_clip()  # first open: thumbnail of frame 0
+        else:
+            recent.touch("clips", src.path)  # keep its stored position and thumbnail
+        self._refresh_recent()
 
     def _set_enabled(self, on: bool):
         for w in (self.slider, self.frame_spin, self.time_edit, self.save_btn, self.run_btn, self.crop_btn):
@@ -692,6 +783,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Could not decode frame {index}", 4000)
             return
         self.index = index
+        self._frame = frame
         self.view.set_image(bgr_to_qimage(frame))
         for w in (self.slider, self.frame_spin):
             w.blockSignals(True)
@@ -894,6 +986,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Wrote {n} frames + manifest.json → {out}", 10000)
 
     def closeEvent(self, e):
+        self._remember_clip()
         self.cancel_batch()
         if self._thread:
             self._thread.quit()

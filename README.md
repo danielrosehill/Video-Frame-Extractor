@@ -45,6 +45,8 @@ uv run video-frame-extractor [VIDEO] [--out DIR] [--at 00:30 | --at f750] [--dem
 
 With no video open, the window shows a welcome panel with **Open video…**, **Open demo clip** and *or try the portrait phone clip*. The same demo clips are under **Help** at any time, and `video-frame-extractor --demo` (or `--demo portrait`) opens one from the command line. The demo clips are two bundled 15-second walkthroughs: a 1920x1080 underpass and a 1080x1920 phone-style cellar. They're installed to `/usr/share/video-frame-extractor/demo/` by the .deb and found in `assets/demo/` when running from source. Set `VFE_DEMO_DIR` to point elsewhere. Credits are below.
 
+**Recent clips.** **File ▸ Open Recent Clip** lists the last five clips, newest first. A recent clip reopens at the frame you left it on. The welcome panel doubles as the home page (**File ▸ Home**, Ctrl+H). It has an **Open last clip** card with a thumbnail of that frame. The list is kept in `~/.config/video-frame-extractor/recent.json` and the thumbnails in `~/.cache/video-frame-extractor/thumbs/` (both follow `XDG_CONFIG_HOME` / `XDG_CACHE_HOME`). Clips that no longer exist drop off the list. An **Open last project** card and a recent-projects menu will join these when projects land.
+
 ### Keys
 
 | Key | Action |
@@ -60,6 +62,7 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 | M | toggle magnifier (Shift+wheel: magnification) |
 | F / 1 | fit / 100% zoom |
 | Ctrl+O | open |
+| Ctrl+H | home page (recent clips) |
 
 The Time box accepts `HH:MM:SS.mmm`, `MM:SS`, plain seconds, or `f<frame>`.
 
