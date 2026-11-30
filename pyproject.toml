@@ -1,6 +1,6 @@
 [project]
 name = "video-frame-extractor"
-version = "1.5"
+version = "1.6"
 description = "Desktop GUI to scrub a video frame by frame, magnify, and extract single frames or batches with a hashed manifest"
 readme = "README.md"
 license = "MIT"
