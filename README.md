@@ -11,8 +11,8 @@ Uses: pulling evidence stills from footage, picking a YouTube thumbnail, grabbin
 - **Scrub** with the slider, or step exactly: ±1 frame, ±1 s, ±10 s. Type a frame number or a time to jump there.
 - **Zoom and pan**: mouse wheel zooms around the cursor, drag to pan, **Fit** / **1:1** buttons.
 - **Magnifier** (M): a loupe that follows the cursor and shows source pixels unsmoothed. Shift+wheel changes its magnification (1.5×–32×).
-- **Save** (Ctrl+S, or Enter): writes the crop if one is drawn, else the whole frame, at full source resolution (PNG by default, also JPG or TIFF). Ctrl+Shift+S always saves the whole frame; Ctrl+Alt+S saves exactly the zoomed-in view. Also in the File menu.
-- **Crop** (C, then drag on the image; drag inside the box to move it): aspect **Free**, **Clip** (the video's own ratio) or a fixed ratio from the **16:9 ▾** button (16:9, 9:16, 4:3, 3:4, 1:1, 4:5, 3:2, 2:3, 21:9), in the options bar above the frame. The box stays put while you step through frames, and the Batch page can apply it to every batch frame. The crop rectangle is recorded in the manifest.
+- **Save** (Ctrl+S, or Enter): writes the crop if one is drawn, else the whole frame, at full source resolution (PNG by default, also JPG or TIFF). Ctrl+Shift+S always saves the whole frame; Ctrl+Alt+S saves exactly the zoomed-in view. Also in the File menu. Every save is confirmed by a green banner over the frame naming what was saved and where (the status bar line alone was easy to miss, and before v1.9 a working Ctrl+S looked like it had done nothing).
+- **Crop** (C, then drag on the image; drag inside the box to move it, drag a corner or edge handle to resize it; **X** or Esc clears it). A bar under the box shows its size with **Save crop** and **✕** buttons. Aspect: **Free**, **Clip** (the video's own ratio) or a fixed ratio from the **16:9 ▾** button (16:9, 9:16, 4:3, 3:4, 1:1, 4:5, 3:2, 2:3, 21:9), in the options bar above the frame. The box stays put while you step through frames, and the Batch page can apply it to every batch frame. The crop rectangle is recorded in the manifest.
 - **Annotate** from the tool strip left of the frame: **A** arrow, **O** ellipse, **R** rectangle, **D** filled box (redaction), **B** blur (pixelate + blur for faces, plates, documents), **T** text box. Marks belong to the frame they are drawn on, are burned into saves (file suffix `_annotated`, so the clean save is never overwritten) and each one is listed in the manifest.
 - **Metadata page**: file, MD5 / SHA-1 / SHA-256, recording start/end, device and location, video, audio and container, beside every ffprobe field with a filter box. Copy as a text report or export as JSON.
 - **Batch extract**, optionally limited to a frame range:
@@ -69,12 +69,13 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 | E | evidence caption on/off for saved frames |
 | **Tools** (press the key again to go back to Hand) | |
 | H | hand: pan; click a mark to select it, drag to move it |
-| C | crop (drag to draw, drag inside to move) |
+| C | crop (drag to draw, drag inside to move, drag a handle to resize) |
+| X | clear the crop |
 | A / O / R / D / B / T | arrow / ellipse / rectangle / filled box / blur / text |
 | [ / ] | smaller / bigger: selected text size or line width |
 | Delete | delete the selected mark |
 | Ctrl+Z | undo the last annotation change |
-| Esc | cancel drawing, then deselect, then back to Hand, then clear the crop |
+| Esc | back out one step: cancel drawing, then deselect, then clear the crop, then back to Hand |
 | V | crop to view: the crop becomes what is on screen (fitted to the aspect) |
 | Ctrl+I / J / K / L | move the crop 10 px; Ctrl+Shift for 1 px |
 | **View** | |
@@ -97,7 +98,7 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 
 **Evidence caption (E).** When on, each saved frame or crop gets a white strip **below** the picture (nothing in the image is covered) with: file name, frame N / last, time into the clip; the recording time of that frame; the crop region and the source's SHA-256; and when and with which version it was extracted. The same lines go into `manifest.json` as `caption`. Recording time comes from the container: Android phones write `creation_time` when recording **stops** (confirmed on a OnePlus Nord 3, Android 16), so for Android files the start is `creation_time − duration`. The caption says which rule it used. Precision is about ±1 s, because `creation_time` has whole seconds. A transcode can drop this metadata; keep it with `-map_metadata 0 -movflags +use_metadata_tags`.
 
-**Layout.** The Examine page follows the usual image-tool layout: a tool strip on the left of the frame, an options bar above it (settings for the active tool on the left: crop aspect, or colour / width / text size; Fit, 1:1, zoom and Magnifier on the right), and a panel on the right with the **Position** readout (frame / last, time into clip, wall-clock recording time of the frame, cursor pixel and its RGB), **Save** and **Annotations on this frame**. The timeline marks annotated frames in cyan and saved frames in green.
+**Layout.** Dark theme (Fusion style, same on KDE, GNOME or anything else). The Examine page: a tool strip left of the frame (each button shows its key), an options bar above it with settings for the active tool only (crop aspect, or colour / width / text size), and below it the timeline and one transport bar: frame and time boxes on the left, the transport buttons (first, −1 s, −1 frame, play, +1 frame, +1 s, last) in the middle, and mute, Fit, 1:1, zoom and Magnifier on the right. The right panel shows only what you need every time, the **Frame** readout and **Save**; everything else is folded away: **Annotations** (opens by itself once a frame has marks), **Export options** (format, evidence caption, burn-in, output folder) and **Details** (recording time of the frame, cursor pixel and RGB). The timeline marks annotated frames in cyan and saved frames in green.
 
 **Annotations.** Pick a tool and drag on the frame. A text box takes its text size from the height you drag (or click for a default box), then you type the label in the options bar and press Enter. It defaults to black on a white box; untick **White box** for text straight on the image. [ and ] resize the selected text box, or change the line width of the selected shape. Select a mark with the Hand tool (or in the list) to move it, recolour it or delete it. What you see is what is saved: the preview is drawn by the same renderer (`annotations.render`, no Qt) that writes the file. Untick **Burn in annotations** to save a clean frame. Marks are kept per frame for the session; they are not saved to disk except through the frames you save.
 
