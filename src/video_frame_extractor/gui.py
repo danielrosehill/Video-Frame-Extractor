@@ -1570,7 +1570,7 @@ class MainWindow(QMainWindow):
         fw = QApplication.focusWidget()
         if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
             self._enter_commit(fw)
-        self._save(self.view.crop_tuple())
+        self._save_drawn()
 
     def _enter(self):
         """Enter: confirm the entry if a text box has focus, else save like Ctrl+S."""
@@ -1578,7 +1578,7 @@ class MainWindow(QMainWindow):
         if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
             self._enter_commit(fw)
             return
-        self._save(self.view.crop_tuple())
+        self._save_drawn()
 
     def _enter_commit(self, fw):
         """Apply what was typed in fw (text label, time, frame) and hand focus back to the frame."""
@@ -2082,18 +2082,19 @@ class MainWindow(QMainWindow):
                                     crop, overlay=self.overlay_chk.isChecked(), annotations=anns or None)
         except Exception as exc:
             QMessageBox.critical(self, "Save failed", str(exc))
-            return
+            return False
         what = "crop of frame" if crop else "frame"
         marks = f" with {len(anns)} mark{'s' if len(anns) > 1 else ''}" if anns else ""
         self.statusBar().showMessage(f"Saved {what} {self.index}{marks} → {path}", 8000)
         size = f"  {crop[2]} × {crop[3]}" if crop else ""
-        self.view.toast.show_message(f"✓  Saved {'crop' if crop else 'frame'} {self.index}{size}{marks}  →  {path.parent.name}/")
+        self.view.toast.show_message(f"✓  Saved {'crop' if crop else 'frame'} {self.index}{size}{marks}", ms=1600)
         self.saved_frames.add(self.index)
         self._update_marks()
         if self.project:  # the project card shows the latest extraction
             img = cv2.imread(str(path))
             thumb = recent.write_thumb(self.project, img) if img is not None else None
             recent.touch("projects", self.project, thumb=thumb)
+        return True
 
     def save_view(self):
         """Save exactly what is on screen: the zoomed-in, panned part of the frame (Ctrl+Alt+S)."""
@@ -2148,6 +2149,15 @@ class MainWindow(QMainWindow):
 
     def save_current(self):
         self._save(None)
+
+    def _save_drawn(self):
+        """Ctrl+S / Enter / Save crop: save the drawn crop (else the frame). After a crop is saved the
+        crop is cleared and the tool goes back to Hand, so the next step starts clean."""
+        crop = self.view.crop_tuple()
+        if self._save(crop) and crop:
+            self.view.set_crop(None)
+            if self.view.tool == "crop":
+                self.set_tool("hand")
 
     def save_crop(self):
         crop = self.view.crop_tuple()
