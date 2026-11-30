@@ -12,7 +12,7 @@ Not planned for a release yet. Recorded 2026-11-30.
 ## Viewer
 - Resize handles on the crop box (today: redraw it or drag it to move).
 - Upscale a crop (e.g. Real-ESRGAN, off-laptop) for reading small text such as model plates.
-- Frame-exact seeking for variable-frame-rate phone video via a PyAV packet-timestamp index (OpenCV seeks by fps-derived time; see README "Accuracy").
+- Frame-exact seeking for variable-frame-rate phone video via a packet-timestamp index (OpenCV seeks by fps-derived time; see README "Accuracy"). Frame-Extraction-Plugin `ffx.py lookup` already builds one without decoding: `ffprobe -show_packets` pts sorted into presentation order, discarded packets dropped. Reuse that approach.
 - Show true per-frame PTS in the UI and manifest.
 - Burn-in stamp option (source, frame number, timestamp) on export — the Frame-Extraction-Plugin `stamp-frames` skill does this with ffmpeg.
 - Bookmarks/markers on the scrubber, then "extract all marked".
