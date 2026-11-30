@@ -63,7 +63,7 @@ Version: $VERSION
 Architecture: all
 Maintainer: Daniel Rosehill <public@danielrosehill.com>
 Installed-Size: $SIZE
-Depends: python3 (>= 3.12), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-opencv, python3-numpy
+Depends: python3 (>= 3.12), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-pyside6.qtmultimedia, python3-opencv, python3-numpy, ffmpeg
 Section: video
 Priority: optional
 Homepage: https://github.com/danielrosehill/Video-Frame-Extractor

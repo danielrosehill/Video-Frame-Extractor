@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -22,6 +23,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QShortcut,
+    QTransform,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -45,7 +47,6 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSlider,
     QSpinBox,
     QStackedWidget,
     QToolButton,
@@ -54,6 +55,12 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, core, demo, recent
+from .timeline import Timeline
+
+try:  # playback is optional: without Qt Multimedia the app still scrubs and saves
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
+except ImportError:  # pragma: no cover
+    QMediaPlayer = None
 
 VIDEO_FILTER = "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mts *.ts *.wmv *.flv *.3gp);;All files (*)"
 ACCENT = QColor(255, 204, 0)
@@ -359,6 +366,15 @@ class FrameView(QGraphicsView):
 
 
 # ---------------------------------------------------------------------------
+class PeaksLoader(QObject):
+    """Reads waveform peaks off the GUI thread; result carries the path so stale ones are dropped."""
+
+    done = Signal(str, object)  # path, np.ndarray | None
+
+    def load(self, path: Path) -> None:
+        threading.Thread(target=lambda: self.done.emit(str(path), core.audio_peaks(path)), daemon=True).start()
+
+
 class BatchWorker(QObject):
     progress = Signal(int, int)
     finished = Signal(str, int, str)  # out_dir, count, error
@@ -414,9 +430,12 @@ class MainWindow(QMainWindow):
         self.view.cropChanged.connect(self._crop_changed)
 
         # -- bottom transport bar -----------------------------------------
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.slider.valueChanged.connect(self._slider_moved)
+        self.timeline = Timeline(ACCENT)
+        self.timeline.setToolTip("Click or drag to scrub · wheel: scroll · Ctrl+wheel: zoom · double-click: whole clip")
+        self.timeline.seekRequested.connect(self._slider_moved)
+        self.peaks_loader = PeaksLoader(self)
+        self.peaks_loader.done.connect(self._peaks_loaded)
+        self._setup_player()
         self.decode_timer = QTimer(self, singleShot=True, interval=30)
         self.decode_timer.timeout.connect(self._decode_pending)
         self.frame_spin = QSpinBox()
@@ -436,6 +455,12 @@ class MainWindow(QMainWindow):
 
         nav = QHBoxLayout()
         nav.addWidget(_button("Open…", self.open_dialog, "Ctrl+O, or drop a video on the window"))
+        nav.addSpacing(12)
+        self.play_btn = _button("▶ Play", self.toggle_play, "Space · pausing lands on the exact frame")
+        self.play_btn.setMinimumWidth(90)
+        self.mute_btn = _button("Mute", self.toggle_mute, "Ctrl+M · mute playback audio", True)
+        nav.addWidget(self.play_btn)
+        nav.addWidget(self.mute_btn)
         nav.addSpacing(12)
         nav.addWidget(_button("−10 s", lambda: self.step_seconds(-10), "Ctrl+Left"))
         nav.addWidget(_button("−1 s", lambda: self.step_seconds(-1), "Shift+Left"))
@@ -460,7 +485,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.welcome)
         self.stack.addWidget(self.view)
         ll.addWidget(self.stack, 1)
-        ll.addWidget(self.slider)
+        ll.addWidget(self.timeline)
         ll.addLayout(nav)
 
         # -- sidebar: Save -------------------------------------------------
@@ -609,6 +634,8 @@ class MainWindow(QMainWindow):
             "Ctrl+-": lambda: self.view.zoom_by(1 / 1.25),
             # crop to the visible area
             "V": self.view.crop_to_view,
+            "Space": self.toggle_play,
+            "Ctrl+M": lambda: self.mute_btn.click(),
         }
         # pan the view: I J K L (arrows stay on frame stepping), Alt+arrows as aliases;
         # Shift = half a screen. Ctrl+I J K L nudge the crop 10 px, Ctrl+Shift 1 px.
@@ -751,6 +778,8 @@ class MainWindow(QMainWindow):
         """Record the open clip in the recent list with its position and a thumbnail of the frame on screen."""
         if not self.source:
             return
+        if self.playing():
+            self.pause()  # so the thumbnail and position are the exact frame
         try:
             thumb = recent.write_thumb(self.source.path, self._frame) if self._frame is not None else None
             recent.touch("clips", self.source.path, position=max(self.index, 0), thumb=thumb)
@@ -806,7 +835,12 @@ class MainWindow(QMainWindow):
         self._frame = None
         info = src.info
         last = max(info.frame_count - 1, 0)
-        for w in (self.slider, self.frame_spin, self.start_spin, self.end_spin):
+        self.timeline.set_clip(info.frame_count, info.fps)
+        self.peaks_loader.load(src.path)
+        if self.player:
+            self.player.stop()
+            self.player.setSource(QUrl.fromLocalFile(str(src.path)))
+        for w in (self.frame_spin, self.start_spin, self.end_spin):
             w.blockSignals(True)
             w.setRange(0, last)
             w.blockSignals(False)
@@ -831,13 +865,90 @@ class MainWindow(QMainWindow):
         self._refresh_recent()
 
     def _set_enabled(self, on: bool):
-        for w in (self.slider, self.frame_spin, self.time_edit, self.save_btn, self.run_btn, self.crop_btn):
+        for w in (self.timeline, self.frame_spin, self.time_edit, self.save_btn, self.run_btn, self.crop_btn, self.play_btn):
             w.setEnabled(on)
 
     # -- navigation --------------------------------------------------------
+    # -- playback (Qt Multimedia) ----------------------------------------------
+    # Playback runs through QMediaPlayer for smooth video with audio in sync. Frames it delivers
+    # are only for display; pausing snaps to the exact frame via OpenCV, so stepping, saving
+    # and the frame number stay frame-accurate.
+    def _setup_player(self):
+        self.player = None
+        if QMediaPlayer is None:
+            return
+        self.player = QMediaPlayer(self)
+        self.audio_out = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio_out)
+        self.sink = QVideoSink(self)
+        self.player.setVideoSink(self.sink)
+        self.sink.videoFrameChanged.connect(self._play_frame)
+        self.player.playbackStateChanged.connect(self._play_state)
+        self.player.mediaStatusChanged.connect(self._media_status)
+        self.player.errorOccurred.connect(lambda _e, msg: self.statusBar().showMessage(f"Playback: {msg}", 8000))
+
+    def playing(self) -> bool:
+        return bool(self.player) and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+
+    def toggle_play(self):
+        if not self.source:
+            return
+        if not self.player:
+            self.statusBar().showMessage("Playback needs Qt Multimedia (python3-pyside6.qtmultimedia)", 6000)
+            return
+        if self.playing():
+            self.pause()
+            return
+        start = self.index if self.index < self.source.info.frame_count - 1 else 0
+        self.player.setPosition(int(start / self.source.info.fps * 1000))
+        self.player.play()
+
+    def pause(self):
+        """Pause and replace the displayed playback frame with the exact decoded frame."""
+        if not self.player or not self.source:
+            return
+        self.player.pause()
+        index = self.source.seconds_to_frame(self.player.position() / 1000)
+        self.index = -1
+        self.goto(index)
+
+    def toggle_mute(self):
+        if self.player:
+            self.audio_out.setMuted(self.mute_btn.isChecked())
+        self.mute_btn.setText("Muted" if self.mute_btn.isChecked() else "Mute")
+
+    def _play_frame(self, frame):
+        if not self.playing() or not self.source or not frame.isValid():
+            return
+        img = frame.toImage()
+        info = self.source.info
+        if (img.width(), img.height()) == (info.height, info.width) and hasattr(frame, "rotation"):
+            angle = {"Clockwise90": 90, "Clockwise180": 180, "Clockwise270": 270}.get(frame.rotation().name, 90)
+            img = img.transformed(QTransform().rotate(angle))
+        if (img.width(), img.height()) != (info.width, info.height):
+            img = img.scaled(info.width, info.height)
+        self.view.set_image(img)
+        index = self.source.clamp(self.source.seconds_to_frame(frame.startTime() / 1e6))
+        self.index = index
+        self._show_position(index)
+
+    def _play_state(self, state):
+        self.play_btn.setText("❚❚ Pause" if state == QMediaPlayer.PlaybackState.PlayingState else "▶ Play")
+
+    def _media_status(self, status):
+        if status == QMediaPlayer.MediaStatus.EndOfMedia and self.source:
+            self.index = -1
+            self.goto(self.source.info.frame_count - 1)
+
+    def _peaks_loaded(self, path: str, peaks):
+        if self.source and str(self.source.path) == path:
+            self.timeline.set_peaks(peaks)
+
     def goto(self, index: int):
         if not self.source:
             return
+        if self.playing():
+            self.player.pause()  # any explicit move stops playback and shows the exact frame
         index = self.source.clamp(int(index))
         if index == self.index:
             return
@@ -848,10 +959,13 @@ class MainWindow(QMainWindow):
         self.index = index
         self._frame = frame
         self.view.set_image(bgr_to_qimage(frame))
-        for w in (self.slider, self.frame_spin):
-            w.blockSignals(True)
-            w.setValue(index)
-            w.blockSignals(False)
+        self._show_position(index)
+
+    def _show_position(self, index: int):
+        self.timeline.set_position(index)
+        self.frame_spin.blockSignals(True)
+        self.frame_spin.setValue(index)
+        self.frame_spin.blockSignals(False)
         self.time_edit.setText(core.format_timecode(self.source.frame_to_seconds(index)))
 
     def step(self, n: int):
@@ -862,6 +976,9 @@ class MainWindow(QMainWindow):
             self.goto(self.index + int(round(s * self.source.info.fps)))
 
     def _slider_moved(self, v: int):
+        if self.playing():  # scrubbing while playing keeps playing from there
+            self.player.setPosition(int(v / self.source.info.fps * 1000))
+            return
         self._pending = v
         if not self.decode_timer.isActive():
             self.decode_timer.start()
@@ -955,6 +1072,8 @@ class MainWindow(QMainWindow):
     def _save(self, crop):
         if not self.source:
             return
+        if self.playing():
+            self.pause()
         self.statusBar().showMessage("Saving… (hashing source on first save)")
         QApplication.processEvents()
         try:
@@ -1049,6 +1168,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Wrote {n} frames + manifest.json → {out}", 10000)
 
     def closeEvent(self, e):
+        if self.player:
+            self.player.stop()
         self._remember_clip()
         self.cancel_batch()
         if self._thread:

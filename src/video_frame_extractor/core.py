@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import random
+import shutil
+import subprocess
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -65,6 +67,44 @@ class VideoInfo:
     @property
     def duration_s(self) -> float:
         return self.frame_count / self.fps if self.fps else 0.0
+
+
+PEAK_RATE = 100  # waveform peaks per second of audio (10 ms buckets)
+PEAK_SAMPLE_RATE = 8000  # decode rate for peaks: plenty for a waveform, fast to decode
+
+
+def has_audio(path: str | os.PathLike) -> bool:
+    """True if ffprobe finds an audio stream (False if there is none or ffprobe is missing)."""
+    if not shutil.which("ffprobe"):
+        return False
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True,
+    )
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def audio_peaks(path: str | os.PathLike, rate: int = PEAK_RATE) -> np.ndarray | None:
+    """Waveform peaks of the first audio stream: max |sample| per 1/rate s, float32 in 0..1.
+
+    None if the file has no audio or ffmpeg is not installed. Decodes to mono 8 kHz s16 via ffmpeg
+    (approach borrowed from My-Weird-Prompts pipeline/generators/waveform_peaks.py).
+    """
+    if not shutil.which("ffmpeg") or not has_audio(path):
+        return None
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1",
+         "-ar", str(PEAK_SAMPLE_RATE), "-f", "s16le", "-"],
+        capture_output=True,
+    )
+    if r.returncode != 0 or not r.stdout:
+        return None
+    samples = np.abs(np.frombuffer(r.stdout, dtype="<i2").astype(np.float32)) / 32768.0
+    per = PEAK_SAMPLE_RATE // rate
+    n = len(samples) // per
+    if n == 0:
+        return np.zeros(0, np.float32)
+    return samples[: n * per].reshape(n, per).max(axis=1)
 
 
 class VideoSource:

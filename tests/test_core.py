@@ -97,3 +97,27 @@ def test_crop_single_and_batch(video, tmp_path):
     out, files = core.run_batch(s, "every_n_frames", 15, tmp_path / "b", crop=(50, 40, 100, 100))
     assert cv2.imread(str(files[0])).shape[:2] == (8, 14)
     assert core.parse_crop("1,2,3x4") == (1, 2, 3, 4)
+
+
+def test_audio_peaks(tmp_path):
+    import shutil
+    import subprocess
+
+    from video_frame_extractor import core
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    clip = tmp_path / "av.mp4"
+    # 2 s: loud tone for the first second, quiet for the second
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=black:size=64x64:rate=25:duration=2",
+         "-f", "lavfi", "-i", "sine=frequency=440:duration=2,volume='if(lt(t,1),1,0.1)':eval=frame",
+         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip)],
+        check=True,
+    )
+    peaks = core.audio_peaks(clip)
+    assert peaks is not None and abs(len(peaks) - 2 * core.PEAK_RATE) <= 5
+    assert peaks[20:80].mean() > 4 * peaks[120:180].mean()
+    silent = tmp_path / "silent.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(clip), "-an", "-c", "copy", str(silent)], check=True)
+    assert core.audio_peaks(silent) is None

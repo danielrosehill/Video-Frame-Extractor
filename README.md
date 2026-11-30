@@ -51,6 +51,8 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 
 | Key | Action |
 |---|---|
+| Space | play / pause (pausing lands on the exact frame) |
+| Ctrl+M | mute playback |
 | ← / → (or , / .) | previous / next frame |
 | Shift+← / → | −/+ 1 second |
 | Ctrl+← / → | −/+ 10 seconds |
@@ -67,6 +69,8 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 | Ctrl+I / J / K / L | move the crop 10 px; Ctrl+Shift for 1 px |
 | Ctrl+O | open |
 | Ctrl+H | home page (recent clips) |
+
+**Playback and the timeline.** **▶ Play** (Space) plays the clip with sound; **Mute** (Ctrl+M) silences it. Playback runs through Qt Multimedia (FFmpeg backend). When you pause, the app shows the exact decoded frame (OpenCV), so the frame number, stepping and saves stay frame-accurate. Stepping, typing a frame or saving during playback pauses first. Under the frame is a timeline with a time ruler, the audio waveform (`no audio` for silent clips) and the playhead. Click or drag on it to scrub; dragging while playing keeps playing from there. The wheel scrolls it, Ctrl+wheel zooms (around the cursor, down to individual frame ticks) and a double-click shows the whole clip again. While zoomed in, the view pages along with the playhead. The waveform is read in the background with ffmpeg (mono 8 kHz, peak per 10 ms: `core.audio_peaks`).
 
 **Cropping by zoom and pan.** Zoom in with `+` and pan with I J K L until the screen shows exactly the part you want, then press `V` (Crop to view) and `Shift+S` to save the crop. Fine-tune with Ctrl+I J K L first if needed. Plain arrow keys stay on frame stepping, which is why panning uses I J K L.
 
