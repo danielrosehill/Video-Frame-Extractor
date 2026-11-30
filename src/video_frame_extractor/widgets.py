@@ -3,7 +3,7 @@ the on-image save toast and the floating crop bar. No app logic here."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QTimer, Signal
 from PySide6.QtCore import QPointF, QRectF
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
@@ -53,7 +53,7 @@ QToolButton#flat, QPushButton#flat {{ background: transparent; border: 1px solid
 QToolButton#flat:hover, QPushButton#flat:hover {{ background: {RAISED}; border-color: {BORDER}; }}
 
 QToolButton#tool {{ background: transparent; border: 1px solid transparent; border-radius: 7px;
-                    font-size: 18px; padding: 0 0 4px 0; }}
+                    padding: 0; }}
 QToolButton#tool:hover {{ background: {RAISED}; }}
 QToolButton#tool:checked {{ background: {ACCENT_HEX}; color: #16130a; border: none; }}
 
@@ -270,17 +270,16 @@ class CropBar(QFrame):
 class ToolButton(QToolButton):
     """Tool-strip button: a big glyph with its shortcut key in the corner."""
 
-    def __init__(self, glyph: str, key: str):
+    def __init__(self, kind: str, key: str):
         super().__init__()
         self.setObjectName("tool")
-        self.setText(glyph)
+        self.setIcon(tool_icon(kind))
+        self.setIconSize(QSize(22, 22))
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._key = key
         self.setCheckable(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFixedSize(42, 42)
-        f = self.font()
-        f.setPixelSize(19)
-        self.setFont(f)
 
     def paintEvent(self, e):
         super().paintEvent(e)
@@ -366,3 +365,73 @@ def glyph_icon(kind: str, color: str = TEXT, size: int = 18) -> QIcon:
     p.end()
     pm.setDevicePixelRatio(2.0)
     return QIcon(pm)
+
+
+def _tool_pixmap(kind: str, color: str, size: int) -> QPixmap:
+    """One tool icon, line style on a 24-unit grid (2-unit round strokes), drawn at 2x for HiDPI."""
+    s = size * 2
+    pm = QPixmap(s, s)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(s / 24, s / 24)
+    c = QColor(color)
+    pen = QPen(c, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    def path(*pts, close=False):
+        pa = QPainterPath()
+        pa.moveTo(*pts[0])
+        for pt in pts[1:]:
+            pa.lineTo(*pt)
+        if close:
+            pa.closeSubpath()
+        p.drawPath(pa)
+
+    if kind == "hand":  # pan / move: four-way arrows
+        path((12, 2), (12, 22))
+        path((2, 12), (22, 12))
+        path((9, 5), (12, 2), (15, 5))
+        path((9, 19), (12, 22), (15, 19))
+        path((5, 9), (2, 12), (5, 15))
+        path((19, 9), (22, 12), (19, 15))
+    elif kind == "crop":  # the classic crop marks: two interlocking L shapes
+        path((6, 2), (6, 18), (22, 18))
+        path((2, 6), (18, 6), (18, 22))
+    elif kind == "arrow":
+        path((5, 19), (19, 5))
+        path((9, 5), (19, 5), (19, 15))
+    elif kind == "ellipse":
+        p.drawEllipse(QRectF(3, 5, 18, 14))
+    elif kind == "rect":
+        p.drawRoundedRect(QRectF(3, 5, 18, 14), 2, 2)
+    elif kind == "box":  # filled box (redaction)
+        p.setBrush(c)
+        p.drawRoundedRect(QRectF(3, 5, 18, 14), 2, 2)
+    elif kind == "blur":  # pixelate: a 3x3 grid of cells at different strengths
+        p.setPen(Qt.PenStyle.NoPen)
+        alphas = (255, 110, 200, 140, 255, 90, 210, 120, 255)
+        for i, a in enumerate(alphas):
+            cc = QColor(c)
+            cc.setAlpha(a)
+            p.setBrush(cc)
+            x, y = 3 + (i % 3) * 6.2, 3 + (i // 3) * 6.2
+            p.drawRoundedRect(QRectF(x, y, 5.4, 5.4), 1, 1)
+    elif kind == "text":
+        path((4, 7), (4, 4), (20, 4), (20, 7))
+        path((12, 4), (12, 20))
+        path((9, 20), (15, 20))
+    p.end()
+    pm.setDevicePixelRatio(2.0)
+    return pm
+
+
+def tool_icon(kind: str, size: int = 22) -> QIcon:
+    """Light icon normally, dark on the yellow checked state."""
+    icon = QIcon()
+    icon.addPixmap(_tool_pixmap(kind, TEXT, size), QIcon.Mode.Normal, QIcon.State.Off)
+    icon.addPixmap(_tool_pixmap(kind, "#16130a", size), QIcon.Mode.Normal, QIcon.State.On)
+    icon.addPixmap(_tool_pixmap(kind, "#5a5d64", size), QIcon.Mode.Disabled, QIcon.State.Off)
+    icon.addPixmap(_tool_pixmap(kind, "#5a5d64", size), QIcon.Mode.Disabled, QIcon.State.On)
+    return icon

@@ -893,7 +893,7 @@ class MainWindow(QMainWindow):
         sl.setSpacing(3)
         for tool in TOOLS:
             glyph, key, tip = TOOL_INFO[tool]
-            b = ToolButton(glyph, key)
+            b = ToolButton(tool, key)
             b.setToolTip(f"<b>{TOOL_NAMES[tool]}</b> &nbsp;<code>{key}</code><br>{tip}")
             b.clicked.connect(lambda _=False, t=tool: self.set_tool(t))
             self.tool_group.addButton(b)
