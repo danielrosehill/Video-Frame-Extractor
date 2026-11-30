@@ -61,8 +61,14 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 | Esc | clear the crop |
 | M | toggle magnifier (Shift+wheel: magnification) |
 | F / 1 | fit / 100% zoom |
+| + (or =, Ctrl+=) / − (Ctrl+−) | zoom in / out around the centre of the view |
+| I / J / K / L (or Alt+↑ ← ↓ →) | pan up / left / down / right by 1/8 of the view; with Shift, half a view |
+| V | crop to view: the crop becomes what is on screen (fitted to the Aspect preset) |
+| Ctrl+I / J / K / L | move the crop 10 px; Ctrl+Shift for 1 px |
 | Ctrl+O | open |
 | Ctrl+H | home page (recent clips) |
+
+**Cropping by zoom and pan.** Zoom in with `+` and pan with I J K L until the screen shows exactly the part you want, then press `V` (Crop to view) and `Shift+S` to save the crop. Fine-tune with Ctrl+I J K L first if needed. Plain arrow keys stay on frame stepping, which is why panning uses I J K L.
 
 The Time box accepts `HH:MM:SS.mmm`, `MM:SS`, plain seconds, or `f<frame>`.
 

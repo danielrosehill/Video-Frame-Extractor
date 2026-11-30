@@ -187,6 +187,43 @@ class FrameView(QGraphicsView):
         if self.fit_mode:
             self.fit()
 
+    # -- keyboard zoom / pan / crop nudge ---------------------------------------
+    def zoom_by(self, f: float) -> None:
+        """Zoom by factor f around the centre of the view (keyboard and buttons)."""
+        if self.image is None or not 0.02 <= self.zoom() * f <= 64:
+            return
+        self.fit_mode = False
+        old = self.transformationAnchor()
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.scale(f, f)
+        self.setTransformationAnchor(old)
+        self.zoomChanged.emit(self.zoom())
+
+    def pan(self, dx: float, dy: float) -> None:
+        """Pan by a fraction of the visible area (dx=-0.125 moves the view left by 1/8 of its width)."""
+        h, v = self.horizontalScrollBar(), self.verticalScrollBar()
+        h.setValue(h.value() + round(dx * self.viewport().width()))
+        v.setValue(v.value() + round(dy * self.viewport().height()))
+        self._update_loupe()
+
+    def visible_rect(self) -> QRectF:
+        """The part of the image currently on screen, in source pixels."""
+        r = self.mapToScene(self.viewport().rect()).boundingRect()
+        return r.intersected(self._bounds())
+
+    def crop_to_view(self) -> None:
+        """Set the crop to what is on screen (shrunk to the aspect preset if one is set)."""
+        if self.image is None:
+            return
+        self.set_crop(self.visible_rect())
+        if self.aspect:
+            self.set_aspect(self.aspect)
+
+    def nudge_crop(self, dx: int, dy: int) -> None:
+        """Move the crop rectangle by (dx, dy) source pixels, kept inside the image."""
+        if self.crop is not None:
+            self.set_crop(self._fit_inside(self.crop.translated(dx, dy)))
+
     # -- crop --------------------------------------------------------------
     def set_crop_mode(self, on: bool) -> None:
         self.crop_mode = on
@@ -451,10 +488,13 @@ class MainWindow(QMainWindow):
         vg = QGridLayout(view_box)
         vg.addWidget(_button("Fit", self.view.fit, "F"), 0, 0)
         vg.addWidget(_button("1:1", lambda: self.view.set_zoom(1.0), "1 · one screen pixel per source pixel"), 0, 1)
-        vg.addWidget(self.loupe_btn, 1, 0, 1, 2)
-        hint = QLabel("Wheel: zoom · drag: pan")
+        vg.addWidget(_button("Zoom −", lambda: self.view.zoom_by(1 / 1.25), "−"), 1, 0)
+        vg.addWidget(_button("Zoom +", lambda: self.view.zoom_by(1.25), "+ or ="), 1, 1)
+        vg.addWidget(self.loupe_btn, 2, 0, 1, 2)
+        hint = QLabel("Wheel or + / −: zoom · drag or I J K L: pan (Shift: bigger steps)")
+        hint.setWordWrap(True)
         hint.setStyleSheet("color: palette(placeholder-text);")
-        vg.addWidget(hint, 2, 0, 1, 2)
+        vg.addWidget(hint, 3, 0, 1, 2)
 
         # -- sidebar: Crop -------------------------------------------------
         self.crop_btn = _button("Draw crop", self.toggle_crop_mode, "C · drag on the image; drag inside to move", True)
@@ -471,8 +511,10 @@ class MainWindow(QMainWindow):
         cg.addWidget(_button("Clear", lambda: self.view.set_crop(None), "Esc"), 0, 1)
         cg.addWidget(QLabel("Aspect"), 1, 0)
         cg.addWidget(self.aspect_combo, 1, 1)
-        cg.addWidget(self.crop_label, 2, 0, 1, 2)
-        cg.addWidget(self.batch_crop_chk, 3, 0, 1, 2)
+        cg.addWidget(_button("Crop to view", self.view.crop_to_view,
+                             "V · crop to what is on screen: zoom and pan to frame it, then Shift+S"), 2, 0, 1, 2)
+        cg.addWidget(self.crop_label, 3, 0, 1, 2)
+        cg.addWidget(self.batch_crop_chk, 4, 0, 1, 2)
 
         # -- sidebar: Batch ------------------------------------------------
         self.mode_combo = QComboBox()
@@ -555,7 +597,24 @@ class MainWindow(QMainWindow):
             "F": self.view.fit,
             "1": lambda: self.view.set_zoom(1.0),
             "Ctrl+O": self.open_dialog,
+            # zoom around the view centre
+            "+": lambda: self.view.zoom_by(1.25),
+            "=": lambda: self.view.zoom_by(1.25),
+            "Ctrl+=": lambda: self.view.zoom_by(1.25),
+            "-": lambda: self.view.zoom_by(1 / 1.25),
+            "Ctrl+-": lambda: self.view.zoom_by(1 / 1.25),
+            # crop to the visible area
+            "V": self.view.crop_to_view,
         }
+        # pan the view: I J K L (arrows stay on frame stepping), Alt+arrows as aliases;
+        # Shift = half a screen. Ctrl+I J K L nudge the crop 10 px, Ctrl+Shift 1 px.
+        for key, alt, (dx, dy) in (("I", "Up", (0, -1)), ("J", "Left", (-1, 0)), ("K", "Down", (0, 1)), ("L", "Right", (1, 0))):
+            keys[key] = lambda dx=dx, dy=dy: self.view.pan(dx / 8, dy / 8)
+            keys[f"Alt+{alt}"] = keys[key]
+            keys[f"Shift+{key}"] = lambda dx=dx, dy=dy: self.view.pan(dx / 2, dy / 2)
+            keys[f"Alt+Shift+{alt}"] = keys[f"Shift+{key}"]
+            keys[f"Ctrl+{key}"] = lambda dx=dx, dy=dy: self.view.nudge_crop(dx * 10, dy * 10)
+            keys[f"Ctrl+Shift+{key}"] = lambda dx=dx, dy=dy: self.view.nudge_crop(dx, dy)
         for seq, fn in keys.items():
             QShortcut(QKeySequence(seq), self, activated=fn)
 
