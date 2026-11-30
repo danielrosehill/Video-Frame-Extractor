@@ -210,6 +210,17 @@ class FrameView(QGraphicsView):
         self.crop_bar = CropBar(self.viewport())
         self.toast = Toast(self.viewport())
         self.zoomChanged.connect(lambda _z: self._place_crop_bar())
+        # zoomed in: a pill top-right shows the zoom and one click goes back to the whole frame
+        self.zoom_pill = QPushButton(self.viewport())
+        self.zoom_pill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.zoom_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.zoom_pill.setToolTip("Back to the whole frame  (F, Esc, 0 or double-click)")
+        self.zoom_pill.setStyleSheet("QPushButton { background: rgba(20,21,24,225); border: 1px solid #34363c;"
+                                     " border-radius: 14px; padding: 5px 14px; font-weight: 600; }"
+                                     "QPushButton:hover { border-color: #f5b800; color: #f5b800; }")
+        self.zoom_pill.clicked.connect(self.fit)
+        self.zoom_pill.hide()
+        self.zoomChanged.connect(lambda _z: self._place_zoom_pill())
 
     # -- frame + annotations -------------------------------------------------
     def show_frame(self, frame: np.ndarray, anns: list[dict]) -> None:
@@ -348,6 +359,7 @@ class FrameView(QGraphicsView):
         if self.fit_mode:
             self.fit()
         self._place_crop_bar()
+        self._place_zoom_pill()
         self.toast.reposition()
 
     # -- keyboard zoom / pan / crop nudge ---------------------------------------
@@ -571,7 +583,20 @@ class FrameView(QGraphicsView):
             self.select(i)
             self.textEditRequested.emit()
             return
+        if self.tool == "hand" and e.button() == Qt.MouseButton.LeftButton and self.image is not None:
+            self.fit()  # double-click with Hand: back to the whole frame
+            return
         super().mouseDoubleClickEvent(e)
+
+    def _place_zoom_pill(self) -> None:
+        if self.fit_mode or self.image is None:
+            self.zoom_pill.hide()
+            return
+        self.zoom_pill.setText(f"{self.zoom() * 100:.0f}%   ⤢  Fit")
+        self.zoom_pill.adjustSize()
+        self.zoom_pill.move(self.viewport().width() - self.zoom_pill.width() - 14, 14)
+        self.zoom_pill.show()
+        self.zoom_pill.raise_()
 
     def mouseMoveEvent(self, e):
         self._last_pos = e.position().toPoint()
@@ -1228,7 +1253,7 @@ class MainWindow(QMainWindow):
                        for t in TOOLS] + [
                 ("V", "Crop to what is on screen", v.crop_to_view),
                 ("X", "Clear the crop", self.clear_crop),
-                ("Esc", "Back out one step: cancel drawing · deselect · clear crop · back to Hand", self.escape),
+                ("Esc", "Back out one step: cancel drawing · deselect · clear crop · back to Hand · zoom out to fit", self.escape),
                 ("Delete, Backspace", "Delete the selected mark", self.delete_annotation),
                 ("Ctrl+Z", "Undo the last annotation change", self.undo),
                 ("]", "Bigger: selected text / line width", lambda: self.bump_size(1)),
@@ -1237,7 +1262,7 @@ class MainWindow(QMainWindow):
                 ("Ctrl+I, Ctrl+J, Ctrl+K, Ctrl+L", "Nudge crop 10 px", None),
             ]),
             ("View", [
-                ("F", "Fit the frame to the window", v.fit),
+                ("F, 0, Ctrl+0", "Fit: back to the whole frame (also Esc, double-click, or the zoom pill)", v.fit),
                 ("1", "Zoom 1:1 (one screen pixel per source pixel)", lambda: v.set_zoom(1.0)),
                 ("+, =, Ctrl+=", "Zoom in", lambda: v.zoom_by(1.25)),
                 ("-, Ctrl+-", "Zoom out", lambda: v.zoom_by(1 / 1.25)),
@@ -1511,6 +1536,8 @@ class MainWindow(QMainWindow):
             self.clear_crop()
         elif self.view.tool != "hand":
             self.set_tool("hand")
+        elif not self.view.fit_mode:
+            self.view.fit()
 
     def clear_crop(self):
         """X (or the ✕ on the crop bar): remove the crop rectangle."""

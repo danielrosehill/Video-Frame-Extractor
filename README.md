@@ -9,7 +9,7 @@ Uses: pulling evidence stills from footage, picking a YouTube thumbnail, grabbin
 ## Features
 
 - **Scrub** with the slider, or step exactly: ±1 frame, ±1 s, ±10 s. Type a frame number or a time to jump there.
-- **Zoom and pan**: mouse wheel zooms around the cursor, drag to pan, **Fit** / **1:1** buttons.
+- **Zoom and pan**: mouse wheel zooms around the cursor, drag to pan, **Fit** / **1:1** buttons. When zoomed in, a pill in the frame's top-right corner shows the zoom; click it, or press **F**, **0**, Ctrl+0 or Esc, or double-click with the Hand tool, to get back to the whole frame.
 - **Magnifier** (M): a loupe that follows the cursor and shows source pixels unsmoothed. Shift+wheel changes its magnification (1.5×–32×).
 - **Save** (Ctrl+S, or Enter): writes the crop if one is drawn, else the whole frame, at full source resolution (PNG by default, also JPG or TIFF). Ctrl+Shift+S always saves the whole frame; Ctrl+Alt+S saves exactly the zoomed-in view. Also in the File menu. Every save is confirmed by a short green banner over the frame. Saving a crop then clears the crop and returns to the Hand tool, ready for the next one (the status bar line alone was easy to miss, and before v1.9 a working Ctrl+S looked like it had done nothing).
 - **Crop** (C, then drag on the image; drag inside the box to move it, drag a corner or edge handle to resize it; **X** or Esc clears it). A bar under the box shows its size with **Save crop** and **✕** buttons. Aspect: **Free**, **Clip** (the video's own ratio) or a fixed ratio from the **16:9 ▾** button (16:9, 9:16, 4:3, 3:4, 1:1, 4:5, 3:2, 2:3, 21:9), in the options bar above the frame. The box stays put while you step through frames, and the Batch page can apply it to every batch frame. The crop rectangle is recorded in the manifest.
@@ -75,11 +75,11 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 | [ / ] | smaller / bigger: selected text size or line width |
 | Delete | delete the selected mark |
 | Ctrl+Z | undo the last annotation change |
-| Esc | back out one step: cancel drawing, then deselect, then clear the crop, then back to Hand |
+| Esc | back out one step: cancel drawing, then deselect, then clear the crop, then back to Hand, then zoom back out to the whole frame |
 | V | crop to view: the crop becomes what is on screen (fitted to the aspect) |
 | Ctrl+I / J / K / L | move the crop 10 px; Ctrl+Shift for 1 px |
 | **View** | |
-| F / 1 | fit / 100% zoom |
+| F (or 0, Ctrl+0) / 1 | fit: the whole frame / 1:1 zoom (one screen pixel per source pixel) |
 | + (or =, Ctrl+=) / − (Ctrl+−) | zoom in / out around the centre of the view |
 | I / J / K / L (or Alt+↑ / ↓) | pan up / left / down / right by 1/8 of the view; with Shift, half a view |
 | M | magnifier (Shift+wheel or Shift+[ ] change its strength) |
