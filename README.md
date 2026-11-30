@@ -92,3 +92,7 @@ Releases: bump `__version__` in `src/video_frame_extractor/__init__.py`, then pu
 Ideas for later (AI-assisted object-triggered extraction, sharpness scoring, finding the sharpest still): [IDEAS.md](IDEAS.md).
 
 License: MIT.
+
+## Demo clip credits
+
+The bundled demo clips in `assets/demo/` are third-party footage with their own licences (see `assets/demo/README.md`): "A Walk Through the Rongankatu Underpass, Tampere" by Laura Vaara, soundsofchanges.eu, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), trimmed; and a Munich apartment-block cellar walk by Pittigrilli, [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
