@@ -86,7 +86,7 @@ MARK_SAVED = QColor(60, 200, 90)
 # tool -> (glyph on the tool strip, shortcut key, how to use it)
 TOOL_INFO = {
     "hand": ("✋", "H", "Drag to pan. Click a mark to select it, drag to move it."),
-    "crop": ("⛶", "C", "Drag a crop rectangle; drag inside it to move. Enter saves it."),
+    "crop": ("⛶", "C", "Drag a crop rectangle; drag inside it to move. Ctrl+S saves it."),
     "arrow": ("➚", "A", "Drag from the tail to the point of the arrow."),
     "ellipse": ("◯", "O", "Drag a circle or ellipse around the subject."),
     "rect": ("▭", "R", "Drag an outline rectangle."),
@@ -763,7 +763,7 @@ class MainWindow(QMainWindow):
         self.aspect_group.buttonClicked.connect(lambda _b: self._aspect_from_buttons())
         self.crop_label = QLabel("No crop")
         crop_opts = [QLabel("Aspect"), self.aspect_free, self.aspect_clip, self.aspect_ratio,
-                     self._opt_button("Crop to view  V", "Crop to what is on screen: zoom and pan to frame it, then Enter",
+                     self._opt_button("Crop to view  V", "Crop to what is on screen: zoom and pan to frame it, then Ctrl+S",
                                       self.view.crop_to_view),
                      self._opt_button("Clear", "Remove the crop (Esc)", lambda: self.view.set_crop(None)),
                      self.crop_label]
@@ -870,12 +870,12 @@ class MainWindow(QMainWindow):
         pf.addRow("Cursor", self.ro_px)
 
         # -- right panel: save ------------------------------------------------------
-        self.save_btn = _button("Save frame   ⏎", self.save_smart,
-                                "Enter or Ctrl+S: saves the crop if one is drawn, else the whole frame,\n"
+        self.save_btn = _button("Save frame   Ctrl+S", self.save_smart,
+                                "Ctrl+S (or Enter): saves the crop if one is drawn, else the whole frame,\n"
                                 "with this frame's annotations burned in")
         self.save_btn.setStyleSheet("font-weight: bold; padding: 8px;")
-        self.save_full_btn = _button("Full frame  ⇧⏎", self.save_current, "Shift+Enter (or S): the whole frame, ignoring the crop")
-        self.save_view_btn = _button("View  Ctrl+⏎", self.save_view, "Ctrl+Enter: exactly the zoomed-in part on screen")
+        self.save_full_btn = _button("Full frame  Ctrl+Shift+S", self.save_current, "Ctrl+Shift+S: the whole frame, ignoring the crop")
+        self.save_view_btn = _button("View  Ctrl+Alt+S", self.save_view, "Ctrl+Alt+S: exactly the zoomed-in part on screen")
         self.format_combo = QComboBox()
         self.format_combo.addItems(["png", "jpg", "tiff"])
         self.format_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1058,10 +1058,10 @@ class MainWindow(QMainWindow):
                 ("Alt+Left", "Previous annotated or saved frame", lambda: self.jump_mark(-1)),
             ]),
             ("Save", [
-                ("Return, Enter, Ctrl+S", "Save: the crop if drawn, else the whole frame", self.save_smart),
-                ("Shift+Return, Shift+Enter, S", "Save the whole frame (ignore the crop)", self.save_current),
-                ("Ctrl+Return, Ctrl+Enter", "Save exactly the zoomed-in view", self.save_view),
-                ("Shift+S", "Save the crop", self.save_crop),
+                ("Ctrl+S", "Save: the crop if one is drawn, else the whole frame", self.save_smart),
+                ("Ctrl+Shift+S", "Save the whole frame, ignoring the crop", self.save_current),
+                ("Ctrl+Alt+S", "Save exactly the zoomed-in view", self.save_view),
+                ("Return, Enter", "Same as Ctrl+S (in a text box: confirm the entry)", self._enter),
                 ("E", "Evidence caption on / off", lambda: self.overlay_chk.toggle()),
             ]),
             ("Tools", [(TOOL_INFO[t][1], f"{TOOL_NAMES[t]} tool (press again for Hand)", lambda t=t: self.toggle_tool(t))
@@ -1387,23 +1387,34 @@ class MainWindow(QMainWindow):
         crop = self.view.crop_tuple()
         n = len(self.view.anns) if self.burn_chk.isChecked() else 0
         what = "Save crop" if crop else "Save frame"
-        self.save_btn.setText(f"{what}{f' + {n} mark' + ('s' if n > 1 else '') if n else ''}   ⏎")
+        self.save_btn.setText(f"{what}{f' + {n} mark' + ('s' if n > 1 else '') if n else ''}   Ctrl+S")
 
     def save_smart(self):
-        """Enter / Ctrl+S: the crop if one is drawn, else the whole frame. In a text box, Enter just commits."""
+        """Ctrl+S: the crop if one is drawn, else the whole frame. Works wherever the focus is
+        (v1.7 ignored it while the Frame or Time box had focus)."""
         fw = QApplication.focusWidget()
         if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
-            if fw is self.text_edit:
-                self._text_done()
-            elif fw is self.time_edit:
-                self._time_entered()
-                self.view.setFocus()
-            else:
-                fw.clearFocus()
-                self.view.setFocus()
+            self._enter_commit(fw)
+        self._save(self.view.crop_tuple())
+
+    def _enter(self):
+        """Enter: confirm the entry if a text box has focus, else save like Ctrl+S."""
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
+            self._enter_commit(fw)
             return
-        crop = self.view.crop_tuple()
-        self._save(crop)
+        self._save(self.view.crop_tuple())
+
+    def _enter_commit(self, fw):
+        """Apply what was typed in fw (text label, time, frame) and hand focus back to the frame."""
+        if fw is self.text_edit:
+            self._text_done()
+        elif fw is self.time_edit:
+            self._time_entered()
+            self.view.setFocus()
+        else:
+            fw.clearFocus()  # QSpinBox applies its value on focus out
+            self.view.setFocus()
 
     # -- welcome and menus ----------------------------------------------------
     def _welcome_page(self) -> QWidget:
@@ -1503,6 +1514,11 @@ class MainWindow(QMainWindow):
         f.addAction("&Open video…", self.open_dialog)
         self.recent_menu = f.addMenu("Open &Recent Clip")
         self.recent_menu.setToolTipsVisible(True)
+        f.addSeparator()
+        for text, slot in (("&Save (crop if drawn, else frame)\tCtrl+S", self.save_smart),
+                           ("Save &full frame\tCtrl+Shift+S", self.save_current),
+                           ("Save &view (what is on screen)\tCtrl+Alt+S", self.save_view)):
+            f.addAction(text, slot)
         f.addSeparator()
         f.addAction("&New project…", self.new_project, QKeySequence("Ctrl+Shift+N"))
         self.project_menu = f.addMenu("Open &Project")
@@ -1898,7 +1914,7 @@ class MainWindow(QMainWindow):
             recent.touch("projects", self.project, thumb=thumb)
 
     def save_view(self):
-        """Save exactly what is on screen: the zoomed-in, panned part of the frame (Ctrl+Enter)."""
+        """Save exactly what is on screen: the zoomed-in, panned part of the frame (Ctrl+Alt+S)."""
         if not self.source or self.view.image is None:
             return
         r = self.view.visible_rect()
