@@ -58,6 +58,9 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 | Ctrl+← / → | −/+ 10 seconds |
 | Home / End | first / last frame |
 | S | save current frame |
+| Ctrl+Enter | **save view**: save exactly the zoomed-in part on screen |
+| E | evidence caption on/off for saved frames |
+| Ctrl+Shift+N | new project |
 | Shift+S | save the crop |
 | C | crop mode on/off (drag to draw, drag inside to move) |
 | Esc | clear the crop |
@@ -71,6 +74,14 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 | Ctrl+H | home page (recent clips) |
 
 **Playback and the timeline.** **▶ Play** (Space) plays the clip with sound; **Mute** (Ctrl+M) silences it. Playback runs through Qt Multimedia (FFmpeg backend). When you pause, the app shows the exact decoded frame (OpenCV), so the frame number, stepping and saves stay frame-accurate. Stepping, typing a frame or saving during playback pauses first. Under the frame is a timeline with a time ruler, the audio waveform (`no audio` for silent clips) and the playhead. Click or drag on it to scrub; dragging while playing keeps playing from there. The wheel scrolls it, Ctrl+wheel zooms (around the cursor, down to individual frame ticks) and a double-click shows the whole clip again. While zoomed in, the view pages along with the playhead. The waveform is read in the background with ffmpeg (mono 8 kHz, peak per 10 ms: `core.audio_peaks`).
+
+**Projects.** Set a base folder once (**File ▸ Projects base folder…**, default `~/Pictures/Video-Frame-Extractor`). **File ▸ New project…** creates `<base>/<Project-Name>/` with a `project.json`, and makes it the active project. While a project is active, frames go to `<project>/<clip stem>/manual/` (batches to `<project>/<clip stem>/<mode>/`). Switch with **File ▸ Open Project**, or pick "No project" to save next to the video again. The home page has an **Open last project** card, showing the latest frame you saved, next to **Open last clip**. Opening it reopens the project's last clip. An explicit **Output folder…** still overrides everything. Settings (base folder, active project, caption on/off) live in `~/.config/video-frame-extractor/settings.json`.
+
+**Save view (Ctrl+Enter).** Zoom in (`+`), pan (I J K L) until the screen shows what you want, and press Ctrl+Enter. The visible area is saved at source resolution as a crop, without touching any crop rectangle you drew. At Fit it saves the whole frame.
+
+**Evidence caption (E).** When on, each saved frame or crop gets a white strip **below** the picture (nothing in the image is covered) with: file name, frame N / last, time into the clip; the recording time of that frame; the crop region and the source's SHA-256; and when and with which version it was extracted. The same lines go into `manifest.json` as `caption`. Recording time comes from the container: Android phones write `creation_time` when recording **stops** (confirmed on a OnePlus Nord 3, Android 16), so for Android files the start is `creation_time − duration`. The caption says which rule it used. Precision is about ±1 s, because `creation_time` has whole seconds. A transcode can drop this metadata; keep it with `-map_metadata 0 -movflags +use_metadata_tags`.
+
+**Metadata tab.** It shows a summary of the clip: size, duration, displayed vs stored size and rotation, frame rate with **CFR/VFR**, codec, bitrate, audio, recording start (and how it was derived) and the SHA-256 once hashed. Below that are every format tag and stream field from ffprobe (phone model, lens, Android version and so on). CFR/VFR is also shown next to the fps under the frame.
 
 **Cropping by zoom and pan.** Zoom in with `+` and pan with I J K L until the screen shows exactly the part you want, then press `V` (Crop to view) and `Shift+S` to save the crop. Fine-tune with Ctrl+I J K L first if needed. Plain arrow keys stay on frame stepping, which is why panning uses I J K L.
 

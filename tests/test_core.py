@@ -121,3 +121,32 @@ def test_audio_peaks(tmp_path):
     silent = tmp_path / "silent.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(clip), "-an", "-c", "copy", str(silent)], check=True)
     assert core.audio_peaks(silent) is None
+
+
+def test_caption_wraps_and_extends_image():
+    import numpy as np
+
+    from video_frame_extractor import core
+
+    img = np.zeros((200, 300, 3), np.uint8)
+    out = core.add_caption(img, ["short", "a much longer caption line " * 4])
+    assert out.shape[1] == 300 and out.shape[0] > 200
+    assert (out[:200] == 0).all()  # the picture itself is untouched
+    assert (out[200:] == 255).any()  # white strip below
+
+
+def test_projects_create_and_output_dir(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from video_frame_extractor import projects
+
+    monkeypatch.setenv("VFE_CONFIG_DIR", str(tmp_path / "cfg"))
+    p = projects.create(tmp_path / "base", "Flat 3 / inspection")
+    assert p.name == "Flat-3-inspection" and projects.is_project(p)
+    assert projects.name(p) == "Flat 3 / inspection"
+    assert projects.list_projects(tmp_path / "base") == [p]
+    assert projects.output_dir(p, Path("/x/clip.mp4"), "manual") == p / "clip" / "manual"
+    s = projects.load_settings()
+    s.overlay, s.project = True, str(p)
+    projects.save_settings(s)
+    assert projects.load_settings().overlay is True

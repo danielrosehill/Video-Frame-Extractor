@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -49,12 +50,15 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QStackedWidget,
+    QTabWidget,
     QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from . import __version__, core, demo, recent
+from . import __version__, core, demo, projects, recent
 from .timeline import Timeline
 
 try:  # playback is optional: without Qt Multimedia the app still scrubs and saves
@@ -423,6 +427,9 @@ class MainWindow(QMainWindow):
         self._thread: QThread | None = None
         self._worker: BatchWorker | None = None
         self._frame: np.ndarray | None = None  # BGR frame on screen, for the recent-clip thumbnail
+        self.settings = projects.load_settings()
+        p = Path(self.settings.project) if self.settings.project else None
+        self.project: Path | None = p if p and projects.is_project(p) else None
 
         self.view = FrameView()
         self.view.zoomChanged.connect(self._show_zoom)
@@ -510,6 +517,17 @@ class MainWindow(QMainWindow):
         sg.addWidget(_button("Open folder", self.open_out), 2, 1)
         sg.addWidget(_button("Use default folder", self.reset_out, "<video>_frames/<mode>/ next to the video"), 3, 0, 1, 2)
         sg.addWidget(self.out_label, 4, 0, 1, 2)
+        self.save_view_btn = _button("Save view", self.save_view,
+                                     "Ctrl+Enter · save exactly the zoomed-in part on screen")
+        self.save_view_btn.setStyleSheet("font-weight: bold; padding: 6px;")
+        sg.addWidget(self.save_view_btn, 5, 0, 1, 2)
+        self.overlay_chk = QCheckBox("Evidence caption (E)")
+        self.overlay_chk.setToolTip(
+            "Adds a strip under each saved image: file, frame / total, time into clip, recording time,\n"
+            "crop region, source SHA-256 and extraction time. Recorded in manifest.json.")
+        self.overlay_chk.setChecked(self.settings.overlay)
+        self.overlay_chk.toggled.connect(self._overlay_toggled)
+        sg.addWidget(self.overlay_chk, 6, 0, 1, 2)
 
         # -- sidebar: View -------------------------------------------------
         self.loupe_btn = _button("Magnifier", self.toggle_loupe, "M · Shift+wheel changes magnification", True)
@@ -588,16 +606,31 @@ class MainWindow(QMainWindow):
         form.addRow(self.progress)
         form.addRow(self.count_label)
 
-        side = QWidget()
-        sl = QVBoxLayout(side)
-        for box in (save_box, view_box, crop_box, batch_box):
-            sl.addWidget(box)
-        sl.addStretch()
-        scroll = QScrollArea()
-        scroll.setWidget(side)
-        scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(330)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        def page(*boxes):
+            w = QWidget()
+            pl = QVBoxLayout(w)
+            for b in boxes:
+                pl.addWidget(b)
+            pl.addStretch()
+            sc = QScrollArea()
+            sc.setWidget(w)
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QScrollArea.Shape.NoFrame)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            return sc
+
+        self.meta_tree = QTreeWidget()
+        self.meta_tree.setHeaderLabels(["Field", "Value"])
+        self.meta_tree.setColumnWidth(0, 130)
+        self.meta_tree.setAlternatingRowColors(True)
+        self.sha_timer = QTimer(self, interval=500)
+        self.sha_timer.timeout.connect(self._poll_sha)
+        scroll = QTabWidget()
+        scroll.addTab(page(save_box, view_box, crop_box), "Frame")
+        scroll.addTab(page(batch_box), "Batch")
+        scroll.addTab(self.meta_tree, "Metadata")
+        scroll.setFixedWidth(340)
+        self.side_tabs = scroll
 
         central = QWidget()
         lay = QHBoxLayout(central)
@@ -635,6 +668,9 @@ class MainWindow(QMainWindow):
             # crop to the visible area
             "V": self.view.crop_to_view,
             "Space": self.toggle_play,
+            "Ctrl+Return": self.save_view,
+            "Ctrl+Enter": self.save_view,
+            "E": lambda: self.overlay_chk.toggle(),
             "Ctrl+M": lambda: self.mute_btn.click(),
         }
         # pan the view: I J K L (arrows stay on frame stepping), Alt+arrows as aliases;
@@ -720,8 +756,24 @@ class MainWindow(QMainWindow):
         clip = recent.last("clips")
         if clip:
             self.recent_row.addWidget(self._recent_card("Open last clip", clip, lambda: self.open_recent_clip(clip.path)))
-        # Projects (sprint T-11) add their "Open last project" card here, beside the clip card.
+        last_proj = next((p for p in projects.list_projects(self.settings.base)), None)
+        if last_proj:
+            entry = recent.get("projects", last_proj) or recent.Entry(str(last_proj), 0)
+            card = self._recent_card("Open last project", entry, lambda: self.open_project(last_proj, open_clip=True))
+            card.setText(f"Open last project\n{projects.name(last_proj)}")
+            self.recent_row.addWidget(card)
         self.recent_row.addStretch()
+        if hasattr(self, "project_menu"):
+            self.project_menu.clear()
+            for p in projects.list_projects(self.settings.base)[:10]:
+                a = self.project_menu.addAction(projects.name(p), lambda p=p: self.open_project(p, open_clip=True))
+                a.setCheckable(True)
+                a.setChecked(p == self.project)
+                a.setToolTip(str(p))
+            self.project_menu.addSeparator()
+            none = self.project_menu.addAction("No project (save next to the video)", lambda: self.open_project(None))
+            none.setCheckable(True)
+            none.setChecked(self.project is None)
         if hasattr(self, "recent_menu"):
             self.recent_menu.clear()
             items = recent.entries("clips")
@@ -741,6 +793,11 @@ class MainWindow(QMainWindow):
         f.addAction("&Open video…", self.open_dialog)
         self.recent_menu = f.addMenu("Open &Recent Clip")
         self.recent_menu.setToolTipsVisible(True)
+        f.addSeparator()
+        f.addAction("&New project…", self.new_project, QKeySequence("Ctrl+Shift+N"))
+        self.project_menu = f.addMenu("Open &Project")
+        self.project_menu.setToolTipsVisible(True)
+        f.addAction("Projects &base folder…", self.choose_base)
         f.addSeparator()
         f.addAction("&Quit", self.close)
         h = mb.addMenu("&Help")
@@ -846,7 +903,7 @@ class MainWindow(QMainWindow):
             w.blockSignals(False)
         self.end_spin.setValue(last)
         self.start_spin.setValue(0)
-        self.total_label.setText(f"/ {last}  ({info.fps:.3f} fps)")
+        self.total_label.setText(f"/ {last}  ({info.fps:.3f} fps {core.frame_rate_mode(src.probe())})")
         self.setWindowTitle(
             f"{info.path.name} — {info.width}×{info.height}, {core.format_timecode(info.duration_s)} — Video Frame Extractor"
         )
@@ -858,6 +915,9 @@ class MainWindow(QMainWindow):
         self._aspect_changed(self.aspect_combo.currentText())
         self._update_out_label()
         self._update_count()
+        self._fill_metadata()
+        if self.project:
+            projects.set_last_clip(self.project, src.path)
         if recent.get("clips", src.path) is None:
             self._remember_clip()  # first open: thumbnail of frame 0
         else:
@@ -1039,11 +1099,23 @@ class MainWindow(QMainWindow):
     def _out_dir(self, mode: str) -> Path:
         if self.custom_out:
             return self.custom_out if mode == "manual" else self.custom_out / mode
+        if self.project:
+            return projects.output_dir(self.project, self.source.path, mode)
         return core.default_output_dir(self.source.path, mode)
 
     def _update_out_label(self):
+        title = "Video Frame Extractor"
+        if self.project:
+            title = f"{projects.name(self.project)} — {title}"
+        if self.source:
+            i = self.source.info
+            title = f"{i.path.name} — {i.width}×{i.height}, {core.format_timecode(i.duration_s)} — {title}"
+        self.setWindowTitle(title)
         if self.custom_out:
             self.out_label.setText(f"Saving to {self.custom_out}\n(batches in <mode>/ under it)")
+        elif self.project:
+            stem = self.source.path.stem if self.source else "<clip>"
+            self.out_label.setText(f"Project {projects.name(self.project)}: saving to\n{self.project}/{stem}/<mode>/")
         elif self.source:
             d = core.default_output_dir(self.source.path, "<mode>").parent
             where = "next to the video" if d.parent == self.source.path.parent else f"in {d.parent} (video folder is read-only)"
@@ -1065,7 +1137,7 @@ class MainWindow(QMainWindow):
     def open_out(self):
         if not self.source:
             return
-        d = self.custom_out or core.default_output_dir(self.source.path, "manual").parent
+        d = self.custom_out or self._out_dir("manual").parent
         d.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(d.as_uri())
 
@@ -1077,12 +1149,117 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Saving… (hashing source on first save)")
         QApplication.processEvents()
         try:
-            path = core.save_single(self.source, self.index, self._out_dir("manual"), self.format_combo.currentText(), crop)
+            path = core.save_single(self.source, self.index, self._out_dir("manual"), self.format_combo.currentText(),
+                                    crop, overlay=self.overlay_chk.isChecked())
         except Exception as exc:
             QMessageBox.critical(self, "Save failed", str(exc))
             return
         what = "crop of frame" if crop else "frame"
         self.statusBar().showMessage(f"Saved {what} {self.index} → {path}", 8000)
+        if self.project:  # the project card shows the latest extraction
+            img = cv2.imread(str(path))
+            thumb = recent.write_thumb(self.project, img) if img is not None else None
+            recent.touch("projects", self.project, thumb=thumb)
+
+    def save_view(self):
+        """Save exactly what is on screen: the zoomed-in, panned part of the frame (Ctrl+Enter)."""
+        if not self.source or self.view.image is None:
+            return
+        r = self.view.visible_rect()
+        crop = core.clamp_crop((round(r.x()), round(r.y()), round(r.width()), round(r.height())),
+                               self.source.info.width, self.source.info.height)
+        full = crop == (0, 0, self.source.info.width, self.source.info.height)
+        self._save(None if full else crop)
+
+    def _overlay_toggled(self, on: bool):
+        self.settings.overlay = on
+        projects.save_settings(self.settings)
+        self.statusBar().showMessage(f"Evidence caption {'on' if on else 'off'} for saved frames", 3000)
+
+    # -- projects ---------------------------------------------------------------
+    def new_project(self):
+        name, ok = QInputDialog.getText(self, "New project", f"Project name (folder under {self.settings.base}):")
+        if ok and name.strip():
+            try:
+                path = projects.create(self.settings.base, name)
+            except OSError as exc:
+                QMessageBox.critical(self, "Cannot create project", str(exc))
+                return
+            self.open_project(path)
+
+    def open_project(self, path: Path | None, open_clip: bool = False):
+        """Make `path` the active project (None: save next to the video again)."""
+        self.project = path
+        self.custom_out = None
+        self.settings.project = str(path) if path else ""
+        projects.save_settings(self.settings)
+        if path:
+            recent.touch("projects", path)
+            if self.source:
+                projects.set_last_clip(path, self.source.path)
+            else:
+                last = projects.read(path).get("last_clip")
+                if open_clip and last and Path(last).exists():
+                    self.open_recent_clip(last)
+        self._update_out_label()
+        self._refresh_recent()
+        self.statusBar().showMessage(f"Project: {projects.name(path)} ({path})" if path else "No project", 6000)
+
+    def choose_base(self):
+        d = QFileDialog.getExistingDirectory(self, "Base folder for projects", str(self.settings.base))
+        if d:
+            self.settings.base_folder = d
+            projects.save_settings(self.settings)
+            self._refresh_recent()
+
+    # -- metadata tab -------------------------------------------------------------
+    def _fill_metadata(self):
+        t = self.meta_tree
+        t.clear()
+        src = self.source
+        info, probe = src.info, src.probe()
+        fmt = probe.get("format", {})
+        video = next((st for st in probe.get("streams", []) if st.get("codec_type") == "video"), {})
+        audio = next((st for st in probe.get("streams", []) if st.get("codec_type") == "audio"), None)
+        rotation = next((sd.get("rotation") for sd in video.get("side_data_list", []) if "rotation" in sd), None)
+        rec = src.recorded_at()
+        size = src.path.stat().st_size
+        summary = QTreeWidgetItem(t, ["Summary"])
+        rows = [
+            ("File", src.path.name), ("Folder", str(src.path.parent)),
+            ("Size", f"{size / 1e6:.1f} MB ({size:,} bytes)"),
+            ("Duration", core.format_timecode(float(fmt.get("duration", info.duration_s)))),
+            ("Resolution", f"{info.width}×{info.height} as displayed"),
+            ("Stored as", f"{video.get('width', '?')}×{video.get('height', '?')}, rotation {rotation if rotation is not None else 'none'}"),
+            ("Frame rate", f"{info.fps:.3f} fps, {core.frame_rate_mode(probe)}"),
+            ("Frames", str(info.frame_count)),
+            ("Video codec", f"{video.get('codec_name', '?')} {video.get('profile', '')} {video.get('pix_fmt', '')}".strip()),
+            ("Bitrate", f"{int(fmt['bit_rate']) / 1e6:.1f} Mb/s" if fmt.get("bit_rate") else "?"),
+            ("Audio", f"{audio.get('codec_name')} {audio.get('sample_rate', '?')} Hz, {audio.get('channels', '?')} ch" if audio else "none"),
+            ("Recording start", f"{rec[0].astimezone():%Y-%m-%d %H:%M:%S %z} ({rec[1]})" if rec else "not in metadata"),
+            ("SHA-256", "computing…"),
+        ]
+        for k, v in rows:
+            QTreeWidgetItem(summary, [k, v]).setToolTip(1, v)
+        self._sha_item = summary.child(summary.childCount() - 1)
+        for title, tags in [("Format tags", fmt.get("tags", {}))] + [
+            (f"Stream {st.get('index')} ({st.get('codec_type')})", {**{k: v for k, v in st.items() if not isinstance(v, (dict, list))}, **st.get("tags", {})})
+            for st in probe.get("streams", [])
+        ]:
+            node = QTreeWidgetItem(t, [title])
+            for k, v in tags.items():
+                QTreeWidgetItem(node, [k, str(v)]).setToolTip(1, str(v))
+        summary.setExpanded(True)
+        self.sha_timer.start()
+
+    def _poll_sha(self):
+        if self.source and self.source._sha.done():
+            self.sha_timer.stop()
+            try:
+                self._sha_item.setText(1, self.source.sha256())
+                self._sha_item.setToolTip(1, self.source.sha256())
+            except Exception as exc:  # file vanished, etc.
+                self._sha_item.setText(1, f"failed: {exc}")
 
     def save_current(self):
         self._save(None)
@@ -1123,6 +1300,7 @@ class MainWindow(QMainWindow):
             fmt=self.format_combo.currentText(),
             out_dir=self._out_dir(mode),
             crop=crop,
+            overlay=self.overlay_chk.isChecked(),
         )
 
     def _update_count(self):

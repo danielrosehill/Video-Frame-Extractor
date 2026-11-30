@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -67,6 +67,35 @@ class VideoInfo:
     @property
     def duration_s(self) -> float:
         return self.frame_count / self.fps if self.fps else 0.0
+
+
+def probe(path: str | os.PathLike) -> dict:
+    """ffprobe -show_format -show_streams as a dict; {} if ffprobe is missing or fails."""
+    if not shutil.which("ffprobe"):
+        return {}
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+        capture_output=True, text=True,
+    )
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else {}
+    except ValueError:
+        return {}
+
+
+def frame_rate_mode(info: dict) -> str:
+    """'CFR', 'VFR' or '?' for a probe() result: avg_frame_rate differing from r_frame_rate by more
+    than 0.5% means the timestamps are not evenly spaced (typical phone video)."""
+    for st in info.get("streams", []):
+        if st.get("codec_type") == "video":
+            def rate(t):
+                n, _, d = (t or "0/0").partition("/")
+                return float(n) / float(d) if d and float(d) else 0.0
+            r, a = rate(st.get("r_frame_rate")), rate(st.get("avg_frame_rate"))
+            if not r or not a:
+                return "?"
+            return "CFR" if abs(r - a) / r < 0.005 else "VFR"
+    return "?"
 
 
 PEAK_RATE = 100  # waveform peaks per second of audio (10 ms buckets)
@@ -133,6 +162,36 @@ class VideoSource:
         self._sha: Future[str] = _hash_pool.submit(sha256_file, self.path)
 
     # -- metadata ---------------------------------------------------------
+    def probe(self) -> dict:
+        """ffprobe format + streams as a dict (cached; {} if ffprobe is missing or fails)."""
+        if not hasattr(self, "_probe"):
+            self._probe = probe(self.path)
+        return self._probe
+
+    def recorded_at(self) -> tuple[datetime, str] | None:
+        """(recording start, how it was derived) from container metadata, or None.
+
+        Android writes creation_time when recording stops (confirmed 2026-11-30 on a OnePlus Nord 3,
+        Android 16: file VID20261130160050, creation_time 14:02:23Z = 16:00:50 local start + 91 s),
+        so for files with a com.android.version tag the start is creation_time - duration.
+        Apple's com.apple.quicktime.creationdate is the start, with its own UTC offset.
+        Anything else is taken as the start, which is assumed, and labelled as such."""
+        tags = self.probe().get("format", {}).get("tags", {})
+        raw, basis = tags.get("com.apple.quicktime.creationdate"), "QuickTime creationdate (start)"
+        if not raw:
+            raw, basis = tags.get("creation_time"), "container creation_time, assumed start"
+        if not raw:
+            return None
+        try:
+            t = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if "com.android.version" in tags and "creationdate" not in basis:
+            dur = float(self.probe().get("format", {}).get("duration") or self.info.duration_s)
+            t -= timedelta(seconds=dur)
+            basis = f"Android creation_time (end) minus {dur:.1f} s duration"
+        return t, basis
+
     def sha256(self) -> str:
         """Source hash; computed in the background from open, blocks until done."""
         return self._sha.result()
@@ -324,7 +383,8 @@ class Manifest:
             },
         )
 
-    def add(self, file: Path, index: int, timestamp_s: float, crop: Crop | None = None) -> None:
+    def add(self, file: Path, index: int, timestamp_s: float, crop: Crop | None = None,
+            caption: list[str] | None = None) -> None:
         frames = [f for f in self.data["frames"] if f["file"] != file.name]
         entry = {
             "file": file.name,
@@ -335,6 +395,8 @@ class Manifest:
         }
         if crop:
             entry["crop"] = {"x": crop[0], "y": crop[1], "w": crop[2], "h": crop[3]}
+        if caption:
+            entry["caption"] = caption
         frames.append(entry)
         frames.sort(key=lambda f: f["frame_number"])
         self.data["frames"] = frames
@@ -351,13 +413,67 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def evidence_lines(source: VideoSource, index: int, crop: Crop | None = None) -> list[str]:
+    """Caption text for the evidence overlay (ASCII only: OpenCV's fonts have no other glyphs)."""
+    info = source.info
+    t = source.frame_to_seconds(index)
+    lines = [f"{source.path.name} | frame {index} / {max(info.frame_count - 1, 0)} | {format_timecode(t)} into clip"]
+    rec = source.recorded_at()
+    if rec:
+        start, basis = rec
+        at = (start + timedelta(seconds=t)).astimezone()
+        lines.append(f"Recorded {at:%Y-%m-%d %H:%M:%S.%f}"[:-3] + f" {at:%z} (start {start.astimezone():%H:%M:%S} + {t:.3f} s; {basis})")
+    region = f"crop x{crop[0]} y{crop[1]} {crop[2]}x{crop[3]} of {info.width}x{info.height}" if crop else f"full frame {info.width}x{info.height}"
+    lines.append(f"{region} | source SHA-256 {source.sha256()[:16]}...")
+    lines.append(f"Extracted {datetime.now().astimezone():%Y-%m-%d %H:%M %z} with {TOOL_NAME} {__version__}")
+    return lines
+
+
+def _wrap(lines: list[str], width_of, max_w: int) -> list[str]:
+    """Word-wrap each line so width_of(text) <= max_w; continuation lines are indented."""
+    out = []
+    for line in lines:
+        cur = ""
+        for word in line.split(" "):
+            trial = f"{cur} {word}" if cur else word
+            if cur and width_of(trial) > max_w:
+                out.append(cur)
+                cur = "  " + word
+            else:
+                cur = trial
+        out.append(cur)
+    return out
+
+
+def add_caption(img: np.ndarray, lines: list[str]) -> np.ndarray:
+    """Append a white caption strip with `lines` in black below the image, so nothing in the
+    picture is covered. Text is scaled to the image width (and the strip grows to match)."""
+    h, w = img.shape[:2]
+    font, thick = cv2.FONT_HERSHEY_SIMPLEX, 1
+    widest = max(cv2.getTextSize(line, font, 1.0, thick)[0][0] for line in lines)
+    pad = max(6, w // 100)
+    # Fit the longest line if that keeps the text readable (>= 0.4), else wrap at 0.4.
+    scale = min(max((w - 2 * pad) / widest, 0.4), max(0.5, w / 1800))
+    thick = max(1, round(scale * 1.6))
+    lines = _wrap(lines, lambda t: cv2.getTextSize(t, font, scale, thick)[0][0], w - 2 * pad)
+    line_h = int(cv2.getTextSize("Ag", font, scale, thick)[0][1] * 1.9)
+    strip = np.full((line_h * len(lines) + pad * 2, w, 3), 255, np.uint8)
+    for i, line in enumerate(lines):
+        y = pad + line_h * (i + 1) - line_h // 4
+        cv2.putText(strip, line, (pad, y), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
+    return np.vstack([img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR), strip])
+
+
 def write_frame(
-    source: VideoSource, frame: np.ndarray, index: int, out_dir: Path, fmt: str, crop: Crop | None = None
+    source: VideoSource, frame: np.ndarray, index: int, out_dir: Path, fmt: str, crop: Crop | None = None,
+    caption: list[str] | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     if crop:
         x, y, w, h = crop
         frame = frame[y : y + h, x : x + w]
+    if caption:
+        frame = add_caption(frame, caption)
     path = out_dir / frame_filename(source.path, index, source.info.fps, fmt, crop)
     if not cv2.imwrite(str(path), frame, IMAGE_FORMATS[fmt]):
         raise IOError(f"failed to write {path}")
@@ -365,7 +481,8 @@ def write_frame(
 
 
 def save_single(
-    source: VideoSource, index: int, out_dir: Path | None = None, fmt: str = "png", crop: Crop | None = None
+    source: VideoSource, index: int, out_dir: Path | None = None, fmt: str = "png", crop: Crop | None = None,
+    overlay: bool = False,
 ) -> Path:
     """Save one frame, or a crop of it, and record it in the manual manifest."""
     frame = source.read_at(index)
@@ -375,8 +492,9 @@ def save_single(
         crop = clamp_crop(crop, frame.shape[1], frame.shape[0])
     out_dir = out_dir or default_output_dir(source.path, "manual")
     manifest = Manifest.open(out_dir, source, "manual", {"format": fmt})
-    path = write_frame(source, frame, index, out_dir, fmt, crop)
-    manifest.add(path, index, source.frame_to_seconds(index), crop)
+    caption = evidence_lines(source, index, crop) if overlay else None
+    path = write_frame(source, frame, index, out_dir, fmt, crop, caption)
+    manifest.add(path, index, source.frame_to_seconds(index), crop, caption)
     manifest.save()
     return path
 
@@ -392,6 +510,7 @@ def run_batch(
     seed: int | None = None,
     progress: Callable[[int, int], bool] | None = None,
     crop: Crop | None = None,
+    overlay: bool = False,
 ) -> tuple[Path, list[Path]]:
     """Extract a batch. `progress(done, total)` returning False cancels.
     Returns (output dir, written files)."""
@@ -410,8 +529,9 @@ def run_batch(
     total = len(indices)
     try:
         for done, (idx, frame) in enumerate(source.iter_frames(indices), 1):
-            path = write_frame(source, frame, idx, out_dir, fmt, crop)
-            manifest.add(path, idx, source.frame_to_seconds(idx), crop)
+            caption = evidence_lines(source, idx, crop) if overlay else None
+            path = write_frame(source, frame, idx, out_dir, fmt, crop, caption)
+            manifest.add(path, idx, source.frame_to_seconds(idx), crop, caption)
             written.append(path)
             if progress and progress(done, total) is False:
                 break

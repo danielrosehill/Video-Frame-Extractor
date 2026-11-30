@@ -32,4 +32,6 @@ With a custom output folder in the GUI, manual saves go in that folder itself an
 - A cropped frame has `"crop": {"x", "y", "w", "h"}` (source pixels, after rotation) on its frame entry; a cropped batch also has `params.crop`.
 - Width/height are as displayed (rotation tag applied), not as stored.
 - Saving again into a folder whose manifest has the same `source_path` and `mode` appends (a re-saved frame replaces its entry); otherwise a new manifest replaces it.
+- With the evidence caption on (GUI `E`, or `overlay=True` in `core.save_single` / `core.run_batch`), the frame entry has `"caption": [lines]`: the exact text drawn in a strip below the image (added 2026-11-30, v1.6). `sha256` is of the file as written, caption included. Optional; readers that don't know it can ignore it.
+- With a project active in the GUI, folders are `<project>/<clip stem>/<mode>/` instead of `<video stem>_frames/<mode>/`; the manifest itself is unchanged.
 - `timestamp_s` = `frame_number / source_fps` (see README "Accuracy").
