@@ -8,3 +8,10 @@ Release tier: **small** (tags `v1.0`, `v1.1`, …; see release-versioning habit)
 - Manifest schema is shared with danielrosehill/Frame-Extraction-Plugin: change `docs/manifest.md` and tell that repo if you change it.
 - Future ideas live in `IDEAS.md`, not in issues.
 - Distribution: `.deb` (Package `video-frame-extractor`, Architecture all, depends on Ubuntu's python3-pyside6.*/python3-opencv) built only in CI by `.github/workflows/release.yml` on a `v*` tag; tag must equal `__version__`. Listed in danielrosehill/APT-Public-Repo `packages.yml`; after a release run that repo's `publish.yml`. Never build the .deb on the laptop.
+
+## Flow control
+
+Private planning lives in `planning/`, which is **gitignored** and local only. Never commit it. Read `planning/README.md` for the conventions and `planning/policy.md` for standing instructions. Sprints are in `planning/sprints/`, indexed in `planning/sprints/README.md`.
+
+- If the user mentions something outside the current task, file it in `planning/` (inbox or backlog) and carry on with the task.
+- "What's next", "where are we": check the open sprint file and `planning/backlog.md`.

@@ -3,3 +3,6 @@ __pycache__/
 *.egg-info/
 *_frames/
 dist/
+
+# Private project tracking (local only, never pushed)
+planning/
