@@ -31,6 +31,7 @@ jobs:
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ./dist/*.deb ffmpeg python3-pytest >/dev/null
             frame-extract --version
             QT_QPA_PLATFORM=offscreen python3 -c "import video_frame_extractor.gui"
+            python3 -c "from video_frame_extractor import demo; p = demo.find(\"landscape\"); q = demo.find(\"portrait\"); print(p, q); assert p and q and str(p).startswith(\"/usr/share/\")"
             cp -r tests /tmp/t && cd /tmp && python3 -m pytest -q /tmp/t
           '
       - name: Release

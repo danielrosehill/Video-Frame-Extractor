@@ -46,11 +46,12 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from . import __version__, core
+from . import __version__, core, demo
 
 VIDEO_FILTER = "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mts *.ts *.wmv *.flv *.3gp);;All files (*)"
 ACCENT = QColor(255, 204, 0)
@@ -410,7 +411,10 @@ class MainWindow(QMainWindow):
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.addWidget(self.view, 1)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._welcome_page())
+        self.stack.addWidget(self.view)
+        ll.addWidget(self.stack, 1)
         ll.addWidget(self.slider)
         ll.addLayout(nav)
 
@@ -553,12 +557,78 @@ class MainWindow(QMainWindow):
 
         self._set_enabled(False)
         self._mode_changed()
+        self._build_menus()
         self._crop_changed(None)
         self._update_out_label()
         if video:
             self.load(video)
             if start and self.source:
                 self.goto(self._parse_position(start))
+
+    # -- welcome and menus ----------------------------------------------------
+    def _welcome_page(self) -> QWidget:
+        """Shown in place of the frame view until a video is opened."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.addStretch()
+        title = QLabel("<h2>Video Frame Extractor</h2>")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        text = QLabel(
+            "Step through a video frame by frame, zoom and magnify, crop, and save the frames you need.<br>"
+            "Open a video, drop one on this window, or try the demo clip."
+        )
+        text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        text.setWordWrap(True)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(_button("Open video…", self.open_dialog, "Ctrl+O"))
+        self.demo_btn = _button("Open demo clip", lambda: self.open_demo("landscape"), "A 15 s 16:9 walkthrough bundled with the app")
+        row.addWidget(self.demo_btn)
+        row.addStretch()
+        portrait = QLabel('<a href="portrait">or try the portrait phone clip</a>')
+        portrait.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        portrait.linkActivated.connect(lambda _: self.open_demo("portrait"))
+        has_demo = demo.find("landscape") is not None
+        self.demo_btn.setVisible(has_demo)
+        portrait.setVisible(demo.find("portrait") is not None)
+        for w in (title, text):
+            lay.addWidget(w)
+        lay.addLayout(row)
+        lay.addWidget(portrait)
+        lay.addStretch()
+        return page
+
+    def _build_menus(self):
+        mb = self.menuBar()
+        f = mb.addMenu("&File")
+        f.addAction("&Open video…", self.open_dialog)
+        f.addSeparator()
+        f.addAction("&Quit", self.close)
+        h = mb.addMenu("&Help")
+        h.addAction("Open &demo clip (16:9)", lambda: self.open_demo("landscape"))
+        h.addAction("Open demo clip (&portrait)", lambda: self.open_demo("portrait"))
+        h.addSeparator()
+        h.addAction("&About", self.show_about)
+
+    def open_demo(self, kind: str = "landscape"):
+        path = demo.find(kind)
+        if path is None:
+            QMessageBox.information(
+                self, "Demo clip not found",
+                "The demo clips are not installed. Looked in:\n" + "\n".join(str(d) for d in demo.candidate_dirs()),
+            )
+            return
+        self.load(str(path))
+
+    def show_about(self):
+        QMessageBox.about(
+            self, "About Video Frame Extractor",
+            f"<b>Video Frame Extractor {__version__}</b><br>"
+            "Scrub a video frame by frame, magnify, crop and save frames.<br>"
+            '<a href="https://github.com/danielrosehill/Video-Frame-Extractor">github.com/danielrosehill/Video-Frame-Extractor</a><br><br>'
+            "Demo clips: \"A Walk Through the Rongankatu Underpass, Tampere\" by Laura Vaara, "
+            "soundsofchanges.eu, CC BY 3.0, trimmed; Munich cellar walk by Pittigrilli, CC0.",
+        )
 
     # -- loading -----------------------------------------------------------
     def open_dialog(self):
@@ -597,6 +667,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(
             f"{info.path.name} — {info.width}×{info.height}, {core.format_timecode(info.duration_s)} — Video Frame Extractor"
         )
+        self.stack.setCurrentWidget(self.view)
         self.view.image = None  # reset crop for the new clip
         self._set_enabled(True)
         self.index = -1
@@ -702,7 +773,9 @@ class MainWindow(QMainWindow):
         if self.custom_out:
             self.out_label.setText(f"Saving to {self.custom_out}\n(batches in <mode>/ under it)")
         elif self.source:
-            self.out_label.setText(f"Saving to {self.source.path.stem}_frames/<mode>/ next to the video")
+            d = core.default_output_dir(self.source.path, "<mode>").parent
+            where = "next to the video" if d.parent == self.source.path.parent else f"in {d.parent} (video folder is read-only)"
+            self.out_label.setText(f"Saving to {d.name}/<mode>/ {where}")
         else:
             self.out_label.setText("Saving to <video>_frames/<mode>/ next to the video")
 
@@ -833,8 +906,15 @@ def run(argv: list[str] | None = None) -> int:
     p.add_argument("video", nargs="?", help="video file to open")
     p.add_argument("--out", help="output folder (single saves go here, batches in <out>/<mode>/)")
     p.add_argument("--at", help="start position: timecode (HH:MM:SS.mmm / seconds) or f<frame>, e.g. f750")
+    p.add_argument("--demo", nargs="?", const="landscape", choices=sorted(demo.CLIPS),
+                   help="open a bundled demo clip (default: landscape)")
     p.add_argument("--version", action="version", version=__version__)
     args = p.parse_args(argv)
+    if args.demo and not args.video:
+        clip = demo.find(args.demo)
+        if clip is None:
+            p.error("demo clip not installed")
+        args.video = str(clip)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Video Frame Extractor")
     app.setDesktopFileName("video-frame-extractor")

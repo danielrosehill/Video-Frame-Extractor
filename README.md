@@ -38,8 +38,12 @@ This adds the signed repo at `https://apps.danielrosehill.com/apt` and installs 
 ```bash
 git clone https://github.com/danielrosehill/Video-Frame-Extractor
 cd Video-Frame-Extractor
-uv run video-frame-extractor [VIDEO] [--out DIR] [--at 00:30 | --at f750]
+uv run video-frame-extractor [VIDEO] [--out DIR] [--at 00:30 | --at f750] [--demo [landscape|portrait]]
 ```
+
+### Getting started
+
+With no video open, the window shows a welcome panel with **Open video…**, **Open demo clip** and *or try the portrait phone clip*. The same demo clips are under **Help** at any time, and `video-frame-extractor --demo` (or `--demo portrait`) opens one from the command line. The demo clips are two bundled 15-second walkthroughs: a 1920x1080 underpass and a 1080x1920 phone-style cellar. They're installed to `/usr/share/video-frame-extractor/demo/` by the .deb and found in `assets/demo/` when running from source. Set `VFE_DEMO_DIR` to point elsewhere. Credits are below.
 
 ### Keys
 
@@ -61,7 +65,7 @@ The Time box accepts `HH:MM:SS.mmm`, `MM:SS`, plain seconds, or `f<frame>`.
 
 ## Output
 
-By default frames go next to the video in `<stem>_frames/<mode>/` (`manual/` for single saves). **Output folder…** changes this: single saves go into the chosen folder itself and batches into `<folder>/<mode>/`. File names carry the frame number and timecode, plus the crop rectangle for crops: `clip_f0000856_t00-00-30.015.png`, `clip_f0000856_t00-00-30.015_crop300-150-600x338.png`.
+By default frames go next to the video in `<stem>_frames/<mode>/` (`manual/` for single saves). If the video's folder is read-only, for example the installed demo clips, they go to `~/Pictures/Video-Frame-Extractor/<stem>_frames/<mode>/` instead. **Output folder…** changes this: single saves go into the chosen folder itself and batches into `<folder>/<mode>/`. File names carry the frame number and timecode, plus the crop rectangle for crops: `clip_f0000856_t00-00-30.015.png`, `clip_f0000856_t00-00-30.015_crop300-150-600x338.png`.
 
 ## CLI
 

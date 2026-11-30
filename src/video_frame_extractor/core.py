@@ -194,7 +194,12 @@ IMAGE_FORMATS = {"png": [], "jpg": [cv2.IMWRITE_JPEG_QUALITY, 95], "tiff": []}
 
 
 def default_output_dir(video: Path, mode: str) -> Path:
-    return video.parent / f"{video.stem}_frames" / mode
+    """<video>_frames/<mode>/ next to the video, or under ~/Pictures/Video-Frame-Extractor/ when the
+    video's folder is read-only (e.g. the bundled demo clips in /usr/share)."""
+    parent = video.parent
+    if not os.access(parent, os.W_OK):
+        parent = Path.home() / "Pictures" / "Video-Frame-Extractor"
+    return parent / f"{video.stem}_frames" / mode
 
 
 Crop = tuple[int, int, int, int]  # x, y, w, h in source pixels
