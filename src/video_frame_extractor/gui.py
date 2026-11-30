@@ -426,6 +426,10 @@ class MainWindow(QMainWindow):
         self.time_edit.setFixedWidth(110)
         self.time_edit.setToolTip("Type a time (HH:MM:SS.mmm, MM:SS, seconds) or f<frame> and press Enter")
         self.time_edit.returnPressed.connect(self._time_entered)
+        # Hand focus back to the frame view once a value is entered, or the zoom/pan
+        # keys (+ - I J K L) would be typed into the box instead.
+        self.frame_spin.editingFinished.connect(lambda: self.view.setFocus())
+        self.time_edit.returnPressed.connect(lambda: self.view.setFocus())
         self.total_label = QLabel("")
         self.zoom_label = QLabel("")
         self.pixel_label = QLabel("")
