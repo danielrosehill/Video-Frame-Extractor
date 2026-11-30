@@ -10,7 +10,8 @@ Not planned for a release yet. Recorded 2026-11-30.
 - Heavy inference must run off the laptop (Modal or a hosted API), not locally.
 
 ## Viewer
-- Save the zoomed/visible region (or a drawn rectangle) as a crop at source resolution, recorded in the manifest with its pixel rectangle.
+- Resize handles on the crop box (today: redraw it or drag it to move).
+- Upscale a crop (e.g. Real-ESRGAN, off-laptop) for reading small text such as model plates.
 - Frame-exact seeking for variable-frame-rate phone video via a PyAV packet-timestamp index (OpenCV seeks by fps-derived time; see README "Accuracy").
 - Show true per-frame PTS in the UI and manifest.
 - Burn-in stamp option (source, frame number, timestamp) on export — the Frame-Extraction-Plugin `stamp-frames` skill does this with ffmpeg.

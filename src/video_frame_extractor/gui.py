@@ -1,5 +1,5 @@
 """PySide6 GUI: open a video, scrub frame-accurately, zoom/pan, magnifier loupe,
-save the current frame, run batch extractions."""
+crop with aspect presets, save the current frame or crop, run batch extractions."""
 
 from __future__ import annotations
 
@@ -11,25 +11,30 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
-    QAction,
+    QBrush,
     QColor,
     QDesktopServices,
     QImage,
     QKeySequence,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGraphicsPathItem,
     QGraphicsPixmapItem,
+    QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsView,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -38,6 +43,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QVBoxLayout,
@@ -47,6 +53,7 @@ from PySide6.QtWidgets import (
 from . import __version__, core
 
 VIDEO_FILTER = "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mts *.ts *.wmv *.flv *.3gp);;All files (*)"
+ACCENT = QColor(255, 204, 0)
 
 
 def bgr_to_qimage(frame: np.ndarray) -> QImage:
@@ -84,19 +91,18 @@ class Loupe(QLabel):
         p = QPainter(pm)
         p.setPen(QPen(QColor(255, 204, 0, 180), 1))
         c = self.SIZE // 2
-        p.drawLine(c - 12, c, c - 4, c)
-        p.drawLine(c + 4, c, c + 12, c)
-        p.drawLine(c, c - 12, c, c - 4)
-        p.drawLine(c, c + 4, c, c + 12)
+        for a, b, x, y in ((-12, -4, 1, 0), (4, 12, 1, 0), (-12, -4, 0, 1), (4, 12, 0, 1)):
+            p.drawLine(c + a * x, c + a * y, c + b * x, c + b * y)
         p.end()
         self.setPixmap(pm)
 
 
 class FrameView(QGraphicsView):
-    """Zoom (wheel, around cursor), pan (drag), fit / 1:1, and the loupe."""
+    """Zoom (wheel, around cursor), pan (drag), fit / 1:1, loupe, crop rectangle."""
 
     zoomChanged = Signal(float)
     cursorPixel = Signal(int, int)
+    cropChanged = Signal(object)  # core.Crop | None
 
     def __init__(self):
         super().__init__()
@@ -104,6 +110,16 @@ class FrameView(QGraphicsView):
         self.item = QGraphicsPixmapItem()
         self.item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.scene().addItem(self.item)
+        self.shade = QGraphicsPathItem()
+        self.shade.setBrush(QBrush(QColor(0, 0, 0, 140)))
+        self.shade.setPen(Qt.PenStyle.NoPen)
+        self.scene().addItem(self.shade)
+        self.crop_item = QGraphicsRectItem()
+        pen = QPen(ACCENT, 0, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        pen.setWidth(2)
+        self.crop_item.setPen(pen)
+        self.scene().addItem(self.crop_item)
         self.setBackgroundBrush(QColor(24, 24, 24))
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
@@ -112,12 +128,22 @@ class FrameView(QGraphicsView):
         self.image: QImage | None = None
         self.fit_mode = True
         self.loupe = Loupe(self.viewport())
+        self.loupe_on = False
+        self._last_pos: QPoint | None = None
+        # crop state
+        self.crop_mode = False
+        self.aspect: tuple[float, float] | None = None
+        self.crop: QRectF | None = None
+        self._drag: tuple[str, QPointF, QRectF | None] | None = None  # (kind, anchor, rect at start)
 
+    # -- image / zoom ------------------------------------------------------
     def set_image(self, image: QImage) -> None:
         first = self.image is None or image.size() != self.image.size()
         self.image = image
         self.item.setPixmap(QPixmap.fromImage(image))
         self.scene().setSceneRect(QRectF(image.rect()))
+        if first:
+            self.set_crop(None)
         if first or self.fit_mode:
             self.fit()
         self._update_loupe()
@@ -142,7 +168,7 @@ class FrameView(QGraphicsView):
         if self.image is None:
             return
         steps = e.angleDelta().y() / 120
-        if e.modifiers() & Qt.KeyboardModifier.ShiftModifier and self.loupe.isVisible():
+        if e.modifiers() & Qt.KeyboardModifier.ShiftModifier and self.loupe_on:
             self.loupe.factor = max(1.5, min(self.loupe.factor * (1.25**steps), 32.0))
             self._update_loupe()
             self.zoomChanged.emit(self.zoom())
@@ -158,18 +184,113 @@ class FrameView(QGraphicsView):
         if self.fit_mode:
             self.fit()
 
+    # -- crop --------------------------------------------------------------
+    def set_crop_mode(self, on: bool) -> None:
+        self.crop_mode = on
+        self.setDragMode(QGraphicsView.DragMode.NoDrag if on else QGraphicsView.DragMode.ScrollHandDrag)
+        self.viewport().setCursor(Qt.CursorShape.CrossCursor if on else Qt.CursorShape.OpenHandCursor)
+
+    def set_aspect(self, aspect: tuple[float, float] | None) -> None:
+        self.aspect = aspect
+        if self.crop is not None and aspect:
+            c = self.crop.center()
+            w, h = self.crop.width(), self.crop.height()
+            r = aspect[0] / aspect[1]
+            if w / h > r:
+                w = h * r
+            else:
+                h = w / r
+            self.set_crop(self._fit_inside(QRectF(c.x() - w / 2, c.y() - h / 2, w, h)))
+
+    def set_crop(self, rect: QRectF | None) -> None:
+        if rect is not None and (rect.width() < 2 or rect.height() < 2):
+            rect = None
+        if rect is not None:
+            rect = QRectF(round(rect.x()), round(rect.y()), round(rect.width()), round(rect.height()))
+        self.crop = rect
+        self.crop_item.setRect(rect or QRectF())
+        self.crop_item.setVisible(rect is not None)
+        path = QPainterPath()
+        if rect is not None and self.image is not None:
+            path.addRect(QRectF(self.image.rect()))
+            path.addRect(rect)
+        self.shade.setPath(path)
+        self.cropChanged.emit(self.crop_tuple())
+
+    def crop_tuple(self) -> core.Crop | None:
+        if self.crop is None:
+            return None
+        r = self.crop
+        return int(r.x()), int(r.y()), int(r.width()), int(r.height())
+
+    def _bounds(self) -> QRectF:
+        return QRectF(self.image.rect()) if self.image else QRectF()
+
+    def _fit_inside(self, r: QRectF) -> QRectF:
+        """Shrink (keeping aspect) then shift r so it lies inside the image."""
+        b = self._bounds()
+        s = min(1.0, b.width() / r.width(), b.height() / r.height())
+        r = QRectF(r.x(), r.y(), r.width() * s, r.height() * s)
+        r.moveLeft(max(b.left(), min(r.left(), b.right() - r.width())))
+        r.moveTop(max(b.top(), min(r.top(), b.bottom() - r.height())))
+        return r
+
+    def _rect_from_drag(self, a: QPointF, p: QPointF) -> QRectF:
+        b = self._bounds()
+        p = QPointF(max(b.left(), min(p.x(), b.right())), max(b.top(), min(p.y(), b.bottom())))
+        dx, dy = p.x() - a.x(), p.y() - a.y()
+        if self.aspect:
+            r = self.aspect[0] / self.aspect[1]
+            w, h = abs(dx), abs(dy)
+            if h == 0 or w / h > r:
+                w = h * r
+            else:
+                h = w / r
+            dx = w if dx >= 0 else -w
+            dy = h if dy >= 0 else -h
+        return QRectF(a, QPointF(a.x() + dx, a.y() + dy)).normalized()
+
+    # -- mouse -------------------------------------------------------------
+    def mousePressEvent(self, e):
+        if self.crop_mode and self.image is not None and e.button() == Qt.MouseButton.LeftButton:
+            sp = self.mapToScene(e.position().toPoint())
+            if self.crop is not None and self.crop.contains(sp):
+                self._drag = ("move", sp, QRectF(self.crop))
+                self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            else:
+                b = self._bounds()
+                sp = QPointF(max(b.left(), min(sp.x(), b.right())), max(b.top(), min(sp.y(), b.bottom())))
+                self._drag = ("new", sp, None)
+            return
+        super().mousePressEvent(e)
+
     def mouseMoveEvent(self, e):
-        super().mouseMoveEvent(e)
         self._last_pos = e.position().toPoint()
+        if self._drag:
+            kind, anchor, start = self._drag
+            sp = self.mapToScene(self._last_pos)
+            if kind == "move":
+                r = QRectF(start)
+                r.translate(sp - anchor)
+                self.set_crop(self._fit_inside(r))
+            else:
+                self.set_crop(self._rect_from_drag(anchor, sp))
+        else:
+            super().mouseMoveEvent(e)
         self._update_loupe()
+
+    def mouseReleaseEvent(self, e):
+        if self._drag:
+            self._drag = None
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+            return
+        super().mouseReleaseEvent(e)
 
     def leaveEvent(self, e):
         self.loupe.hide()
         super().leaveEvent(e)
 
-    loupe_on = False
-    _last_pos: QPoint | None = None
-
+    # -- loupe -------------------------------------------------------------
     def toggle_loupe(self) -> bool:
         self.loupe_on = not self.loupe_on
         if not self.loupe_on:
@@ -223,11 +344,21 @@ class BatchWorker(QObject):
         return not self.cancelled
 
 
+def _button(text: str, slot, tip: str = "", checkable: bool = False) -> QPushButton:
+    b = QPushButton(text)
+    b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    b.setCheckable(checkable)
+    b.clicked.connect(slot)
+    if tip:
+        b.setToolTip(tip)
+    return b
+
+
 class MainWindow(QMainWindow):
     def __init__(self, video: str | None = None, out_dir: str | None = None, start: str | None = None):
         super().__init__()
         self.setWindowTitle("Video Frame Extractor")
-        self.resize(1280, 860)
+        self.resize(1400, 900)
         self.setAcceptDrops(True)
         self.source: core.VideoSource | None = None
         self.index = 0
@@ -239,66 +370,103 @@ class MainWindow(QMainWindow):
         self.view = FrameView()
         self.view.zoomChanged.connect(self._show_zoom)
         self.view.cursorPixel.connect(lambda x, y: self.pixel_label.setText(f"px {x},{y}"))
+        self.view.cropChanged.connect(self._crop_changed)
 
+        # -- bottom transport bar -----------------------------------------
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.slider.valueChanged.connect(self._slider_moved)
         self.decode_timer = QTimer(self, singleShot=True, interval=30)
         self.decode_timer.timeout.connect(self._decode_pending)
-
         self.frame_spin = QSpinBox()
         self.frame_spin.setKeyboardTracking(False)
         self.frame_spin.valueChanged.connect(self.goto)
         self.time_edit = QLineEdit()
         self.time_edit.setFixedWidth(110)
-        self.time_edit.setToolTip("Type a time (HH:MM:SS.mmm, MM:SS or seconds) and press Enter")
+        self.time_edit.setToolTip("Type a time (HH:MM:SS.mmm, MM:SS, seconds) or f<frame> and press Enter")
         self.time_edit.returnPressed.connect(self._time_entered)
         self.total_label = QLabel("")
         self.zoom_label = QLabel("")
         self.pixel_label = QLabel("")
 
-        def btn(text, slot, tip=""):
-            b = QPushButton(text)
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.clicked.connect(slot)
-            b.setToolTip(tip)
-            return b
-
         nav = QHBoxLayout()
-        nav.addWidget(btn("Open…", self.open_dialog, "Ctrl+O"))
-        nav.addWidget(btn("⏮ −1 s", lambda: self.step_seconds(-1), "Shift+Left"))
-        nav.addWidget(btn("◀ −1", lambda: self.step(-1), "Left / ,"))
-        nav.addWidget(btn("+1 ▶", lambda: self.step(1), "Right / ."))
-        nav.addWidget(btn("+1 s ⏭", lambda: self.step_seconds(1), "Shift+Right"))
+        nav.addWidget(_button("Open…", self.open_dialog, "Ctrl+O, or drop a video on the window"))
+        nav.addSpacing(12)
+        nav.addWidget(_button("−10 s", lambda: self.step_seconds(-10), "Ctrl+Left"))
+        nav.addWidget(_button("−1 s", lambda: self.step_seconds(-1), "Shift+Left"))
+        nav.addWidget(_button("◀ −1", lambda: self.step(-1), "Left"))
+        nav.addWidget(_button("+1 ▶", lambda: self.step(1), "Right"))
+        nav.addWidget(_button("+1 s", lambda: self.step_seconds(1), "Shift+Right"))
+        nav.addWidget(_button("+10 s", lambda: self.step_seconds(10), "Ctrl+Right"))
+        nav.addSpacing(12)
         nav.addWidget(QLabel("Frame"))
         nav.addWidget(self.frame_spin)
         nav.addWidget(self.total_label)
+        nav.addSpacing(12)
         nav.addWidget(QLabel("Time"))
         nav.addWidget(self.time_edit)
         nav.addStretch()
-        nav.addWidget(btn("Fit", self.view.fit, "F"))
-        nav.addWidget(btn("1:1", lambda: self.view.set_zoom(1.0), "1"))
-        self.loupe_btn = btn("Magnifier", self.toggle_loupe, "M; Shift+wheel changes magnification")
-        self.loupe_btn.setCheckable(True)
-        nav.addWidget(self.loupe_btn)
-        self.save_btn = btn("Save frame", self.save_current, "S")
-        self.save_btn.setStyleSheet("font-weight: bold;")
-        nav.addWidget(self.save_btn)
 
-        # output row
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(self.view, 1)
+        ll.addWidget(self.slider)
+        ll.addLayout(nav)
+
+        # -- sidebar: Save -------------------------------------------------
+        self.save_btn = _button("Save frame", self.save_current, "S: the whole frame at source resolution")
+        self.save_btn.setStyleSheet("font-weight: bold; padding: 6px;")
+        self.save_crop_btn = _button("Save crop", self.save_crop, "Shift+S: only the crop rectangle")
+        self.save_crop_btn.setStyleSheet("font-weight: bold; padding: 6px;")
         self.format_combo = QComboBox()
         self.format_combo.addItems(["png", "jpg", "tiff"])
+        self.format_combo.setToolTip("png/tiff are lossless; jpg is quality 95")
         self.out_label = QLabel()
+        self.out_label.setWordWrap(True)
         self.out_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        out_row = QHBoxLayout()
-        out_row.addWidget(QLabel("Format"))
-        out_row.addWidget(self.format_combo)
-        out_row.addWidget(btn("Output folder…", self.choose_out))
-        out_row.addWidget(btn("Default folder", self.reset_out, "<video>_frames/<mode>/ next to the video"))
-        out_row.addWidget(btn("Open folder", self.open_out))
-        out_row.addWidget(self.out_label, 1)
+        self.out_label.setStyleSheet("color: palette(placeholder-text);")
+        save_box = QGroupBox("Save")
+        sg = QGridLayout(save_box)
+        sg.addWidget(self.save_btn, 0, 0)
+        sg.addWidget(self.save_crop_btn, 0, 1)
+        sg.addWidget(QLabel("Format"), 1, 0)
+        sg.addWidget(self.format_combo, 1, 1)
+        sg.addWidget(_button("Output folder…", self.choose_out), 2, 0)
+        sg.addWidget(_button("Open folder", self.open_out), 2, 1)
+        sg.addWidget(_button("Use default folder", self.reset_out, "<video>_frames/<mode>/ next to the video"), 3, 0, 1, 2)
+        sg.addWidget(self.out_label, 4, 0, 1, 2)
 
-        # batch box
+        # -- sidebar: View -------------------------------------------------
+        self.loupe_btn = _button("Magnifier", self.toggle_loupe, "M · Shift+wheel changes magnification", True)
+        view_box = QGroupBox("View")
+        vg = QGridLayout(view_box)
+        vg.addWidget(_button("Fit", self.view.fit, "F"), 0, 0)
+        vg.addWidget(_button("1:1", lambda: self.view.set_zoom(1.0), "1 · one screen pixel per source pixel"), 0, 1)
+        vg.addWidget(self.loupe_btn, 1, 0, 1, 2)
+        hint = QLabel("Wheel: zoom · drag: pan")
+        hint.setStyleSheet("color: palette(placeholder-text);")
+        vg.addWidget(hint, 2, 0, 1, 2)
+
+        # -- sidebar: Crop -------------------------------------------------
+        self.crop_btn = _button("Draw crop", self.toggle_crop_mode, "C · drag on the image; drag inside to move", True)
+        self.aspect_combo = QComboBox()
+        for name in core.ASPECT_PRESETS:
+            self.aspect_combo.addItem(name)
+        self.aspect_combo.setToolTip("Free, the clip's own ratio, or a standard ratio")
+        self.aspect_combo.currentTextChanged.connect(self._aspect_changed)
+        self.crop_label = QLabel("No crop")
+        self.batch_crop_chk = QCheckBox("Apply crop to batches")
+        crop_box = QGroupBox("Crop")
+        cg = QGridLayout(crop_box)
+        cg.addWidget(self.crop_btn, 0, 0)
+        cg.addWidget(_button("Clear", lambda: self.view.set_crop(None), "Esc"), 0, 1)
+        cg.addWidget(QLabel("Aspect"), 1, 0)
+        cg.addWidget(self.aspect_combo, 1, 1)
+        cg.addWidget(self.crop_label, 2, 0, 1, 2)
+        cg.addWidget(self.batch_crop_chk, 3, 0, 1, 2)
+
+        # -- sidebar: Batch ------------------------------------------------
         self.mode_combo = QComboBox()
         for key, label in core.BATCH_MODES.items():
             self.mode_combo.addItem(label, key)
@@ -315,38 +483,47 @@ class MainWindow(QMainWindow):
         self.count_label = QLabel("")
         for w in (self.value_spin, self.start_spin, self.end_spin):
             w.valueChanged.connect(self._update_count)
-        self.run_btn = btn("Run batch", self.run_batch)
-        self.cancel_btn = btn("Cancel", self.cancel_batch)
+        self.run_btn = _button("Run batch", self.run_batch)
+        self.cancel_btn = _button("Cancel", self.cancel_batch)
         self.cancel_btn.setEnabled(False)
         self.progress = QProgressBar()
-        batch = QGroupBox("Batch extract")
-        form = QFormLayout(batch)
-        form.addRow("Mode", self.mode_combo)
+        batch_box = QGroupBox("Batch extract")
+        form = QFormLayout(batch_box)
+        form.addRow(self.mode_combo)
         self.value_label = QLabel()
         form.addRow(self.value_label, self.value_spin)
-        rng = QHBoxLayout()
-        rng.addWidget(self.start_spin)
-        rng.addWidget(btn("← current", lambda: self.start_spin.setValue(self.index)))
-        rng.addWidget(QLabel("to"))
-        rng.addWidget(self.end_spin)
-        rng.addWidget(btn("← current", lambda: self.end_spin.setValue(self.index)))
-        form.addRow("Frame range", rng)
+        s_row = QHBoxLayout()
+        s_row.addWidget(self.start_spin, 1)
+        s_row.addWidget(_button("current", lambda: self.start_spin.setValue(self.index), "Set to the current frame"))
+        e_row = QHBoxLayout()
+        e_row.addWidget(self.end_spin, 1)
+        e_row.addWidget(_button("current", lambda: self.end_spin.setValue(self.index), "Set to the current frame"))
+        form.addRow("From frame", s_row)
+        form.addRow("To frame", e_row)
         self.seed_row_label = QLabel("Seed")
         form.addRow(self.seed_row_label, self.seed_spin)
         run_row = QHBoxLayout()
         run_row.addWidget(self.run_btn)
         run_row.addWidget(self.cancel_btn)
-        run_row.addWidget(self.progress, 1)
-        run_row.addWidget(self.count_label)
         form.addRow(run_row)
+        form.addRow(self.progress)
+        form.addRow(self.count_label)
+
+        side = QWidget()
+        sl = QVBoxLayout(side)
+        for box in (save_box, view_box, crop_box, batch_box):
+            sl.addWidget(box)
+        sl.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidget(side)
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(330)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         central = QWidget()
-        lay = QVBoxLayout(central)
-        lay.addWidget(self.view, 1)
-        lay.addWidget(self.slider)
-        lay.addLayout(nav)
-        lay.addLayout(out_row)
-        lay.addWidget(batch)
+        lay = QHBoxLayout(central)
+        lay.addWidget(left, 1)
+        lay.addWidget(scroll)
         self.setCentralWidget(central)
         self.statusBar().addPermanentWidget(self.pixel_label)
         self.statusBar().addPermanentWidget(self.zoom_label)
@@ -363,6 +540,9 @@ class MainWindow(QMainWindow):
             "Home": lambda: self.goto(0),
             "End": lambda: self.goto(10**9),
             "S": self.save_current,
+            "Shift+S": self.save_crop,
+            "C": self.toggle_crop_mode,
+            "Esc": lambda: self.view.set_crop(None),
             "M": self.toggle_loupe,
             "F": self.view.fit,
             "1": lambda: self.view.set_zoom(1.0),
@@ -373,6 +553,8 @@ class MainWindow(QMainWindow):
 
         self._set_enabled(False)
         self._mode_changed()
+        self._crop_changed(None)
+        self._update_out_label()
         if video:
             self.load(video)
             if start and self.source:
@@ -415,14 +597,16 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(
             f"{info.path.name} — {info.width}×{info.height}, {core.format_timecode(info.duration_s)} — Video Frame Extractor"
         )
+        self.view.image = None  # reset crop for the new clip
         self._set_enabled(True)
         self.index = -1
         self.goto(0)
+        self._aspect_changed(self.aspect_combo.currentText())
         self._update_out_label()
         self._update_count()
 
     def _set_enabled(self, on: bool):
-        for w in (self.slider, self.frame_spin, self.time_edit, self.save_btn, self.run_btn):
+        for w in (self.slider, self.frame_spin, self.time_edit, self.save_btn, self.run_btn, self.crop_btn):
             w.setEnabled(on)
 
     # -- navigation --------------------------------------------------------
@@ -438,9 +622,9 @@ class MainWindow(QMainWindow):
             return
         self.index = index
         self.view.set_image(bgr_to_qimage(frame))
-        for w, v in ((self.slider, index), (self.frame_spin, index)):
+        for w in (self.slider, self.frame_spin):
             w.blockSignals(True)
-            w.setValue(v)
+            w.setValue(index)
             w.blockSignals(False)
         self.time_edit.setText(core.format_timecode(self.source.frame_to_seconds(index)))
 
@@ -485,6 +669,29 @@ class MainWindow(QMainWindow):
             text += f" · magnifier {self.view.loupe.factor:.1f}×"
         self.zoom_label.setText(text)
 
+    # -- crop --------------------------------------------------------------
+    def toggle_crop_mode(self):
+        if not self.source:
+            return
+        on = not self.view.crop_mode
+        self.view.set_crop_mode(on)
+        self.crop_btn.setChecked(on)
+        self.statusBar().showMessage("Crop: drag on the image to draw, drag inside to move, C to finish" if on else "", 5000)
+
+    def _aspect_changed(self, name: str):
+        preset = core.ASPECT_PRESETS.get(name)
+        if preset == "clip":
+            preset = (self.source.info.width, self.source.info.height) if self.source else None
+        self.view.set_aspect(preset)
+
+    def _crop_changed(self, crop):
+        self.save_crop_btn.setEnabled(crop is not None)
+        if crop is None:
+            self.crop_label.setText("No crop. Press C, then drag on the image.")
+        else:
+            x, y, w, h = crop
+            self.crop_label.setText(f"{w}×{h} px at ({x}, {y})")
+
     # -- output ------------------------------------------------------------
     def _out_dir(self, mode: str) -> Path:
         if self.custom_out:
@@ -493,11 +700,11 @@ class MainWindow(QMainWindow):
 
     def _update_out_label(self):
         if self.custom_out:
-            self.out_label.setText(f"Saving to {self.custom_out} (batches in /<mode>/)")
+            self.out_label.setText(f"Saving to {self.custom_out}\n(batches in <mode>/ under it)")
         elif self.source:
             self.out_label.setText(f"Saving to {self.source.path.stem}_frames/<mode>/ next to the video")
         else:
-            self.out_label.setText("")
+            self.out_label.setText("Saving to <video>_frames/<mode>/ next to the video")
 
     def choose_out(self):
         start = str(self.custom_out or (self.source.path.parent if self.source else Path.home()))
@@ -517,17 +724,28 @@ class MainWindow(QMainWindow):
         d.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(d.as_uri())
 
-    def save_current(self):
+    def _save(self, crop):
         if not self.source:
             return
         self.statusBar().showMessage("Saving… (hashing source on first save)")
         QApplication.processEvents()
         try:
-            path = core.save_single(self.source, self.index, self._out_dir("manual"), self.format_combo.currentText())
+            path = core.save_single(self.source, self.index, self._out_dir("manual"), self.format_combo.currentText(), crop)
         except Exception as exc:
             QMessageBox.critical(self, "Save failed", str(exc))
             return
-        self.statusBar().showMessage(f"Saved frame {self.index} → {path}", 8000)
+        what = "crop of frame" if crop else "frame"
+        self.statusBar().showMessage(f"Saved {what} {self.index} → {path}", 8000)
+
+    def save_current(self):
+        self._save(None)
+
+    def save_crop(self):
+        crop = self.view.crop_tuple()
+        if crop is None:
+            self.statusBar().showMessage("No crop drawn: press C and drag on the image", 5000)
+            return
+        self._save(crop)
 
     # -- batch -------------------------------------------------------------
     def _mode_changed(self):
@@ -548,6 +766,7 @@ class MainWindow(QMainWindow):
     def _batch_args(self) -> dict:
         mode = self.mode_combo.currentData()
         seed = self.seed_spin.value()
+        crop = self.view.crop_tuple() if self.batch_crop_chk.isChecked() else None
         return dict(
             mode=mode,
             value=self.value_spin.value(),
@@ -556,6 +775,7 @@ class MainWindow(QMainWindow):
             seed=None if seed < 0 else seed,
             fmt=self.format_combo.currentText(),
             out_dir=self._out_dir(mode),
+            crop=crop,
         )
 
     def _update_count(self):
@@ -565,7 +785,7 @@ class MainWindow(QMainWindow):
         a = self._batch_args()
         try:
             n = len(core.select_frames(self.source.info, a["mode"], a["value"], a["start"], a["end"], 0))
-            self.count_label.setText(f"{n} frames")
+            self.count_label.setText(f"{n} frames will be extracted")
         except ValueError as exc:
             self.count_label.setText(str(exc))
 
@@ -611,7 +831,7 @@ class MainWindow(QMainWindow):
 def run(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="video-frame-extractor", description="Scrub a video and extract frames.")
     p.add_argument("video", nargs="?", help="video file to open")
-    p.add_argument("--out", help="output folder (manual saves go here, batches in <out>/<mode>/)")
+    p.add_argument("--out", help="output folder (single saves go here, batches in <out>/<mode>/)")
     p.add_argument("--at", help="start position: timecode (HH:MM:SS.mmm / seconds) or f<frame>, e.g. f750")
     p.add_argument("--version", action="version", version=__version__)
     args = p.parse_args(argv)

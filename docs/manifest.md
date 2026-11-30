@@ -29,6 +29,7 @@ With a custom output folder in the GUI, manual saves go in that folder itself an
 ```
 
 - `random` mode adds `params.seed`, so the selection is reproducible.
+- A cropped frame has `"crop": {"x", "y", "w", "h"}` (source pixels, after rotation) on its frame entry; a cropped batch also has `params.crop`.
 - Width/height are as displayed (rotation tag applied), not as stored.
 - Saving again into a folder whose manifest has the same `source_path` and `mode` appends (a re-saved frame replaces its entry); otherwise a new manifest replaces it.
 - `timestamp_s` = `frame_number / source_fps` (see README "Accuracy").

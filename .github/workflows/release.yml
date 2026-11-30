@@ -1,0 +1,40 @@
+name: Release .deb
+
+# Tag vX.Y (small tier: v1.0, v1.1, ...) -> build the .deb, install-test it on Ubuntu 26.04,
+# attach it to a GitHub release. The APT repo (danielrosehill/APT-Public-Repo) picks it up
+# on its next publish.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version from tag
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          CODE=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/video_frame_extractor/__init__.py)
+          [ "$VERSION" = "$CODE" ] || { echo "tag $TAG but __version__ is $CODE"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - run: packaging/build-deb.sh "$VERSION"
+      - name: Install and smoke-test on Ubuntu 26.04
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w ubuntu:26.04 sh -ec '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ./dist/*.deb ffmpeg python3-pytest >/dev/null
+            frame-extract --version
+            QT_QPA_PLATFORM=offscreen python3 -c "import video_frame_extractor.gui"
+            cp -r tests /tmp/t && cd /tmp && python3 -m pytest -q /tmp/t
+          '
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.deb --title "$GITHUB_REF_NAME" --generate-notes

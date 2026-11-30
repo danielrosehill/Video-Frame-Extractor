@@ -26,6 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--time", help="HH:MM:SS.mmm, MM:SS or seconds")
     at.add_argument("--out", type=Path, help="default: <video>_frames/manual/")
     at.add_argument("--format", default="png", choices=sorted(core.IMAGE_FORMATS))
+    at.add_argument("--crop", type=core.parse_crop, help="x,y,w,h in source pixels")
 
     b = sub.add_parser("batch", help="batch extraction")
     b.add_argument("video")
@@ -36,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--seed", type=int, help="random mode seed (recorded in manifest)")
     b.add_argument("--out", type=Path, help="default: <video>_frames/<mode>/")
     b.add_argument("--format", default="png", choices=sorted(core.IMAGE_FORMATS))
+    b.add_argument("--crop", type=core.parse_crop, help="x,y,w,h in source pixels, applied to every frame")
 
     a = p.parse_args(argv)
     src = core.VideoSource(a.video)
@@ -52,10 +54,10 @@ def main(argv: list[str] | None = None) -> int:
             }
         elif a.cmd == "at":
             idx = a.frame if a.frame is not None else src.seconds_to_frame(core.parse_timecode(a.time))
-            path = core.save_single(src, idx, a.out, a.format)
+            path = core.save_single(src, idx, a.out, a.format, a.crop)
             out = {"file": str(path), "frame_number": src.clamp(idx), "manifest": str(path.parent / core.MANIFEST_NAME)}
         else:
-            d, files = core.run_batch(src, a.mode, a.value, a.out, a.format, a.start, a.end, a.seed)
+            d, files = core.run_batch(src, a.mode, a.value, a.out, a.format, a.start, a.end, a.seed, crop=a.crop)
             out = {"out_dir": str(d), "count": len(files), "manifest": str(d / core.MANIFEST_NAME)}
     finally:
         src.close()

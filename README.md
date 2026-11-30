@@ -1,6 +1,6 @@
 # Video Frame Extractor
 
-A small Linux desktop app that does one job: **open a video, step through it frame by frame, look closely, and save frames**, one at a time or in batches. Every save records which frame it came from in a `manifest.json` that also holds SHA-256 hashes of the source and of each output, so you can show where each still came from.
+A small Linux desktop app that does one job: **open a video, step through it frame by frame, look closely, and save frames** (whole or cropped), one at a time or in batches. Every save records which frame it came from in a `manifest.json` that also holds SHA-256 hashes of the source and of each output, so you can show where each still came from.
 
 Uses: pulling evidence stills from footage, picking a YouTube thumbnail, grabbing reference frames, without opening a full video editor.
 
@@ -12,6 +12,7 @@ Uses: pulling evidence stills from footage, picking a YouTube thumbnail, grabbin
 - **Zoom and pan**: mouse wheel zooms around the cursor, drag to pan, **Fit** / **1:1** buttons.
 - **Magnifier** (M): a loupe that follows the cursor and shows source pixels unsmoothed. Shift+wheel changes its magnification (1.5×–32×).
 - **Save frame** (S): writes the current frame at full source resolution (PNG by default, also JPG or TIFF).
+- **Crop** (C, then drag on the image; drag inside the box to move it): aspect ratio **Free**, **Clip** (the video's own ratio) or a standard ratio (16:9, 9:16, 4:3, 3:4, 1:1, 4:5, 3:2, 2:3, 21:9). **Save crop** (Shift+S) writes just that region at source resolution. The box stays put while you step through frames, and **Apply crop to batches** crops every batch frame the same way. The crop rectangle is recorded in the manifest.
 - **Batch extract**, optionally limited to a frame range:
   - every Nth frame
   - one frame every N seconds
@@ -22,21 +23,22 @@ Uses: pulling evidence stills from footage, picking a YouTube thumbnail, grabbin
 - Drag a video onto the window to open it.
 - `frame-extract` CLI that uses the same code and writes the same manifest.
 
-## Install / run
+## Install
 
-Needs [uv](https://docs.astral.sh/uv/). The Qt and OpenCV wheels include their own codecs, including HEVC.
+**Ubuntu 26.04 (APT, with automatic updates):**
+
+```bash
+curl -fsSL https://apps.danielrosehill.com/apt/setup.sh | sudo sh -s -- video-frame-extractor
+```
+
+This adds the signed repo at `https://apps.danielrosehill.com/apt` and installs the package, which uses Ubuntu's own `python3-pyside6.*`, `python3-opencv` and `python3-numpy`. You get the menu entry plus the `video-frame-extractor` and `frame-extract` commands. The .deb is also attached to each [GitHub release](https://github.com/danielrosehill/Video-Frame-Extractor/releases).
+
+**From source with [uv](https://docs.astral.sh/uv/)** (any distro; the PyPI wheels bring their own codecs):
 
 ```bash
 git clone https://github.com/danielrosehill/Video-Frame-Extractor
 cd Video-Frame-Extractor
 uv run video-frame-extractor [VIDEO] [--out DIR] [--at 00:30 | --at f750]
-```
-
-To install it as a command, with a menu entry:
-
-```bash
-uv tool install .
-cp packaging/video-frame-extractor.desktop ~/.local/share/applications/
 ```
 
 ### Keys
@@ -48,6 +50,9 @@ cp packaging/video-frame-extractor.desktop ~/.local/share/applications/
 | Ctrl+← / → | −/+ 10 seconds |
 | Home / End | first / last frame |
 | S | save current frame |
+| Shift+S | save the crop |
+| C | crop mode on/off (drag to draw, drag inside to move) |
+| Esc | clear the crop |
 | M | toggle magnifier (Shift+wheel: magnification) |
 | F / 1 | fit / 100% zoom |
 | Ctrl+O | open |
@@ -56,14 +61,14 @@ The Time box accepts `HH:MM:SS.mmm`, `MM:SS`, plain seconds, or `f<frame>`.
 
 ## Output
 
-By default frames go next to the video in `<stem>_frames/<mode>/` (`manual/` for single saves). **Output folder…** changes this: single saves go into the chosen folder itself and batches into `<folder>/<mode>/`. File names carry the frame number and timecode: `clip_f0000856_t00-00-30.015.png`.
+By default frames go next to the video in `<stem>_frames/<mode>/` (`manual/` for single saves). **Output folder…** changes this: single saves go into the chosen folder itself and batches into `<folder>/<mode>/`. File names carry the frame number and timecode, plus the crop rectangle for crops: `clip_f0000856_t00-00-30.015.png`, `clip_f0000856_t00-00-30.015_crop300-150-600x338.png`.
 
 ## CLI
 
 ```bash
 uv run frame-extract info VIDEO
 uv run frame-extract at VIDEO --time 1:18.5 [--out DIR] [--format png]
-uv run frame-extract at VIDEO --frame 856
+uv run frame-extract at VIDEO --frame 856 --crop 300,150,600,338   # x,y,w,h
 uv run frame-extract batch VIDEO --mode every_n_seconds --value 3 [--start F --end F] [--out DIR]
 uv run frame-extract batch VIDEO --mode random --value 20 --seed 7
 ```
@@ -81,6 +86,8 @@ Output is JSON.
 ```bash
 uv run pytest
 ```
+
+Releases: bump `__version__` in `src/video_frame_extractor/__init__.py`, then push a tag `v<that version>`. `.github/workflows/release.yml` builds the .deb (`packaging/build-deb.sh`), installs and tests it in an `ubuntu:26.04` container and attaches it to a GitHub release. The APT repo serves it after its next publish (`gh workflow run publish.yml -R danielrosehill/APT-Public-Repo`).
 
 Ideas for later (AI-assisted object-triggered extraction, sharpness scoring, finding the sharpest still): [IDEAS.md](IDEAS.md).
 

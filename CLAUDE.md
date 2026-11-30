@@ -7,3 +7,4 @@ Release tier: **small** (tags `v1.0`, `v1.1`, …; see release-versioning habit)
 - GUI check without a display: `QT_QPA_PLATFORM=offscreen` and `MainWindow.grab().save(...)`.
 - Manifest schema is shared with danielrosehill/Frame-Extraction-Plugin: change `docs/manifest.md` and tell that repo if you change it.
 - Future ideas live in `IDEAS.md`, not in issues.
+- Distribution: `.deb` (Package `video-frame-extractor`, Architecture all, depends on Ubuntu's python3-pyside6.*/python3-opencv) built only in CI by `.github/workflows/release.yml` on a `v*` tag; tag must equal `__version__`. Listed in danielrosehill/APT-Public-Repo `packages.yml`; after a release run that repo's `publish.yml`. Never build the .deb on the laptop.

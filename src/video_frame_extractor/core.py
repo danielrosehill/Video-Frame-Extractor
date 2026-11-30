@@ -197,9 +197,42 @@ def default_output_dir(video: Path, mode: str) -> Path:
     return video.parent / f"{video.stem}_frames" / mode
 
 
-def frame_filename(video: Path, index: int, fps: float, fmt: str) -> str:
+Crop = tuple[int, int, int, int]  # x, y, w, h in source pixels
+
+ASPECT_PRESETS = {
+    "Free": None,
+    "Clip": "clip",
+    "16:9": (16, 9),
+    "9:16": (9, 16),
+    "4:3": (4, 3),
+    "3:4": (3, 4),
+    "1:1": (1, 1),
+    "4:5": (4, 5),
+    "3:2": (3, 2),
+    "2:3": (2, 3),
+    "21:9": (21, 9),
+}
+
+
+def parse_crop(text: str) -> Crop:
+    """'x,y,w,h' -> Crop"""
+    parts = [int(round(float(v))) for v in text.replace("x", ",").split(",")]
+    if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
+        raise ValueError(f"crop must be x,y,w,h with positive w,h: {text!r}")
+    return tuple(parts)  # type: ignore[return-value]
+
+
+def clamp_crop(crop: Crop, width: int, height: int) -> Crop:
+    x, y, w, h = crop
+    x, y = max(0, min(x, width - 1)), max(0, min(y, height - 1))
+    w, h = max(1, min(w, width - x)), max(1, min(h, height - y))
+    return x, y, w, h
+
+
+def frame_filename(video: Path, index: int, fps: float, fmt: str, crop: Crop | None = None) -> str:
     tc = format_timecode(index / fps).replace(":", "-")
-    return f"{video.stem}_f{index:07d}_t{tc}.{fmt}"
+    suffix = f"_crop{crop[0]}-{crop[1]}-{crop[2]}x{crop[3]}" if crop else ""
+    return f"{video.stem}_f{index:07d}_t{tc}{suffix}.{fmt}"
 
 
 @dataclass
@@ -246,17 +279,18 @@ class Manifest:
             },
         )
 
-    def add(self, file: Path, index: int, timestamp_s: float) -> None:
+    def add(self, file: Path, index: int, timestamp_s: float, crop: Crop | None = None) -> None:
         frames = [f for f in self.data["frames"] if f["file"] != file.name]
-        frames.append(
-            {
-                "file": file.name,
-                "frame_number": index,
-                "timestamp_s": round(timestamp_s, 6),
-                "timecode": format_timecode(timestamp_s),
-                "sha256": sha256_file(file),
-            }
-        )
+        entry = {
+            "file": file.name,
+            "frame_number": index,
+            "timestamp_s": round(timestamp_s, 6),
+            "timecode": format_timecode(timestamp_s),
+            "sha256": sha256_file(file),
+        }
+        if crop:
+            entry["crop"] = {"x": crop[0], "y": crop[1], "w": crop[2], "h": crop[3]}
+        frames.append(entry)
         frames.sort(key=lambda f: f["frame_number"])
         self.data["frames"] = frames
 
@@ -272,23 +306,32 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def write_frame(source: VideoSource, frame: np.ndarray, index: int, out_dir: Path, fmt: str) -> Path:
+def write_frame(
+    source: VideoSource, frame: np.ndarray, index: int, out_dir: Path, fmt: str, crop: Crop | None = None
+) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / frame_filename(source.path, index, source.info.fps, fmt)
+    if crop:
+        x, y, w, h = crop
+        frame = frame[y : y + h, x : x + w]
+    path = out_dir / frame_filename(source.path, index, source.info.fps, fmt, crop)
     if not cv2.imwrite(str(path), frame, IMAGE_FORMATS[fmt]):
         raise IOError(f"failed to write {path}")
     return path
 
 
-def save_single(source: VideoSource, index: int, out_dir: Path | None = None, fmt: str = "png") -> Path:
-    """Save one frame (the GUI's 'Save frame') and record it in the manual manifest."""
+def save_single(
+    source: VideoSource, index: int, out_dir: Path | None = None, fmt: str = "png", crop: Crop | None = None
+) -> Path:
+    """Save one frame, or a crop of it, and record it in the manual manifest."""
     frame = source.read_at(index)
     if frame is None:
         raise IOError(f"cannot decode frame {index}")
+    if crop:
+        crop = clamp_crop(crop, frame.shape[1], frame.shape[0])
     out_dir = out_dir or default_output_dir(source.path, "manual")
     manifest = Manifest.open(out_dir, source, "manual", {"format": fmt})
-    path = write_frame(source, frame, index, out_dir, fmt)
-    manifest.add(path, index, source.frame_to_seconds(index))
+    path = write_frame(source, frame, index, out_dir, fmt, crop)
+    manifest.add(path, index, source.frame_to_seconds(index), crop)
     manifest.save()
     return path
 
@@ -303,6 +346,7 @@ def run_batch(
     end: int | None = None,
     seed: int | None = None,
     progress: Callable[[int, int], bool] | None = None,
+    crop: Crop | None = None,
 ) -> tuple[Path, list[Path]]:
     """Extract a batch. `progress(done, total)` returning False cancels.
     Returns (output dir, written files)."""
@@ -313,13 +357,16 @@ def run_batch(
     params = {"value": value, "start_frame": start, "end_frame": end, "format": fmt}
     if mode == "random":
         params["seed"] = seed
+    if crop:
+        crop = clamp_crop(crop, source.info.width, source.info.height)
+        params["crop"] = {"x": crop[0], "y": crop[1], "w": crop[2], "h": crop[3]}
     manifest = Manifest.open(out_dir, source, mode, params)
     written: list[Path] = []
     total = len(indices)
     try:
         for done, (idx, frame) in enumerate(source.iter_frames(indices), 1):
-            path = write_frame(source, frame, idx, out_dir, fmt)
-            manifest.add(path, idx, source.frame_to_seconds(idx))
+            path = write_frame(source, frame, idx, out_dir, fmt, crop)
+            manifest.add(path, idx, source.frame_to_seconds(idx), crop)
             written.append(path)
             if progress and progress(done, total) is False:
                 break

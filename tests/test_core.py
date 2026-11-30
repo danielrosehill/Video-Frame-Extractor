@@ -83,3 +83,17 @@ def test_timecodes():
     assert core.parse_timecode("01:02:03.5") == pytest.approx(3723.5)
     assert core.parse_timecode("1:30") == 90
     assert core.parse_timecode("12.25") == 12.25
+
+
+def test_crop_single_and_batch(video, tmp_path):
+    s = core.VideoSource(video)
+    p = core.save_single(s, 4, tmp_path / "m", crop=(10, 8, 20, 12))
+    img = cv2.imread(str(p))
+    assert img.shape[:2] == (12, 20)
+    assert "_crop10-8-20x12" in p.name
+    m = json.loads((tmp_path / "m" / "manifest.json").read_text())
+    assert m["frames"][0]["crop"] == {"x": 10, "y": 8, "w": 20, "h": 12}
+    # crop past the edge is clamped to the frame
+    out, files = core.run_batch(s, "every_n_frames", 15, tmp_path / "b", crop=(50, 40, 100, 100))
+    assert cv2.imread(str(files[0])).shape[:2] == (8, 14)
+    assert core.parse_crop("1,2,3x4") == (1, 2, 3, 4)
