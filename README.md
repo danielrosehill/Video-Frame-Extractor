@@ -11,8 +11,10 @@ Uses: pulling evidence stills from footage, picking a YouTube thumbnail, grabbin
 - **Scrub** with the slider, or step exactly: ±1 frame, ±1 s, ±10 s. Type a frame number or a time to jump there.
 - **Zoom and pan**: mouse wheel zooms around the cursor, drag to pan, **Fit** / **1:1** buttons.
 - **Magnifier** (M): a loupe that follows the cursor and shows source pixels unsmoothed. Shift+wheel changes its magnification (1.5×–32×).
-- **Save frame** (S): writes the current frame at full source resolution (PNG by default, also JPG or TIFF).
-- **Crop** (C, then drag on the image; drag inside the box to move it): aspect ratio **Free**, **Clip** (the video's own ratio) or a standard ratio (16:9, 9:16, 4:3, 3:4, 1:1, 4:5, 3:2, 2:3, 21:9). **Save crop** (Shift+S) writes just that region at source resolution. The box stays put while you step through frames, and **Apply crop to batches** crops every batch frame the same way. The crop rectangle is recorded in the manifest.
+- **Save** (Enter or Ctrl+S): writes the crop if one is drawn, else the whole frame, at full source resolution (PNG by default, also JPG or TIFF). Shift+Enter always saves the whole frame; Ctrl+Enter saves exactly the zoomed-in view.
+- **Crop** (C, then drag on the image; drag inside the box to move it): aspect **Free**, **Clip** (the video's own ratio) or a fixed ratio from the **16:9 ▾** button (16:9, 9:16, 4:3, 3:4, 1:1, 4:5, 3:2, 2:3, 21:9), in the options bar above the frame. The box stays put while you step through frames, and the Batch page can apply it to every batch frame. The crop rectangle is recorded in the manifest.
+- **Annotate** from the tool strip left of the frame: **A** arrow, **O** ellipse, **R** rectangle, **D** filled box (redaction), **B** blur (pixelate + blur for faces, plates, documents), **T** text box. Marks belong to the frame they are drawn on, are burned into saves (file suffix `_annotated`, so the clean save is never overwritten) and each one is listed in the manifest.
+- **Metadata page**: file, MD5 / SHA-1 / SHA-256, recording start/end, device and location, video, audio and container, beside every ffprobe field with a filter box. Copy as a text report or export as JSON.
 - **Batch extract**, optionally limited to a frame range:
   - every Nth frame
   - one frame every N seconds
@@ -50,28 +52,43 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 ### Keys
 
 | Key | Action |
-|---|---|
-| Space | play / pause (pausing lands on the exact frame) |
-| Ctrl+M | mute playback |
+| --- | --- |
+| **Navigate** | |
 | ← / → (or , / .) | previous / next frame |
 | Shift+← / → | −/+ 1 second |
 | Ctrl+← / → | −/+ 10 seconds |
 | Home / End | first / last frame |
-| S | save current frame |
-| Ctrl+Enter | **save view**: save exactly the zoomed-in part on screen |
-| E | evidence caption on/off for saved frames |
-| Ctrl+Shift+N | new project |
+| Alt+← / → | previous / next annotated or saved frame (markers on the timeline) |
+| G / Ctrl+G | type a frame number / a time |
+| Space | play / pause (pausing lands on the exact frame) |
+| Ctrl+M | mute playback |
+| **Save** | |
+| Enter or Ctrl+S | save the crop if one is drawn, else the whole frame (annotations burned in) |
+| Shift+Enter (or S) | save the whole frame, ignoring the crop |
+| Ctrl+Enter | **save view**: exactly the zoomed-in part on screen |
 | Shift+S | save the crop |
-| C | crop mode on/off (drag to draw, drag inside to move) |
-| Esc | clear the crop |
-| M | toggle magnifier (Shift+wheel: magnification) |
+| E | evidence caption on/off for saved frames |
+| **Tools** (press the key again to go back to Hand) | |
+| H | hand: pan; click a mark to select it, drag to move it |
+| C | crop (drag to draw, drag inside to move) |
+| A / O / R / D / B / T | arrow / ellipse / rectangle / filled box / blur / text |
+| [ / ] | smaller / bigger: selected text size or line width |
+| Delete | delete the selected mark |
+| Ctrl+Z | undo the last annotation change |
+| Esc | cancel drawing, then deselect, then back to Hand, then clear the crop |
+| V | crop to view: the crop becomes what is on screen (fitted to the aspect) |
+| Ctrl+I / J / K / L | move the crop 10 px; Ctrl+Shift for 1 px |
+| **View** | |
 | F / 1 | fit / 100% zoom |
 | + (or =, Ctrl+=) / − (Ctrl+−) | zoom in / out around the centre of the view |
-| I / J / K / L (or Alt+↑ ← ↓ →) | pan up / left / down / right by 1/8 of the view; with Shift, half a view |
-| V | crop to view: the crop becomes what is on screen (fitted to the Aspect preset) |
-| Ctrl+I / J / K / L | move the crop 10 px; Ctrl+Shift for 1 px |
-| Ctrl+O | open |
+| I / J / K / L (or Alt+↑ / ↓) | pan up / left / down / right by 1/8 of the view; with Shift, half a view |
+| M | magnifier (Shift+wheel or Shift+[ ] change its strength) |
+| **Pages** | |
+| Ctrl+1 / 2 / 3 | Examine / Batch / Metadata |
 | Ctrl+H | home page (recent clips) |
+| Ctrl+O | open |
+| Ctrl+Shift+N | new project |
+| F1 or ? | the shortcut sheet (Help ▸ Keyboard shortcuts) |
 
 **Playback and the timeline.** **▶ Play** (Space) plays the clip with sound; **Mute** (Ctrl+M) silences it. Playback runs through Qt Multimedia (FFmpeg backend). When you pause, the app shows the exact decoded frame (OpenCV), so the frame number, stepping and saves stay frame-accurate. Stepping, typing a frame or saving during playback pauses first. Under the frame is a timeline with a time ruler, the audio waveform (`no audio` for silent clips) and the playhead. Click or drag on it to scrub; dragging while playing keeps playing from there. The wheel scrolls it, Ctrl+wheel zooms (around the cursor, down to individual frame ticks) and a double-click shows the whole clip again. While zoomed in, the view pages along with the playhead. The waveform is read in the background with ffmpeg (mono 8 kHz, peak per 10 ms: `core.audio_peaks`).
 
@@ -81,9 +98,13 @@ With no video open, the window shows a welcome panel with **Open video…**, **O
 
 **Evidence caption (E).** When on, each saved frame or crop gets a white strip **below** the picture (nothing in the image is covered) with: file name, frame N / last, time into the clip; the recording time of that frame; the crop region and the source's SHA-256; and when and with which version it was extracted. The same lines go into `manifest.json` as `caption`. Recording time comes from the container: Android phones write `creation_time` when recording **stops** (confirmed on a OnePlus Nord 3, Android 16), so for Android files the start is `creation_time − duration`. The caption says which rule it used. Precision is about ±1 s, because `creation_time` has whole seconds. A transcode can drop this metadata; keep it with `-map_metadata 0 -movflags +use_metadata_tags`.
 
-**Metadata tab.** It shows a summary of the clip: size, duration, displayed vs stored size and rotation, frame rate with **CFR/VFR**, codec, bitrate, audio, recording start (and how it was derived) and the SHA-256 once hashed. Below that are every format tag and stream field from ffprobe (phone model, lens, Android version and so on). CFR/VFR is also shown next to the fps under the frame.
+**Layout.** The Examine page follows the usual image-tool layout: a tool strip on the left of the frame, an options bar above it (settings for the active tool on the left: crop aspect, or colour / width / text size; Fit, 1:1, zoom and Magnifier on the right), and a panel on the right with the **Position** readout (frame / last, time into clip, wall-clock recording time of the frame, cursor pixel and its RGB), **Save** and **Annotations on this frame**. The timeline marks annotated frames in cyan and saved frames in green.
 
-**Cropping by zoom and pan.** Zoom in with `+` and pan with I J K L until the screen shows exactly the part you want, then press `V` (Crop to view) and `Shift+S` to save the crop. Fine-tune with Ctrl+I J K L first if needed. Plain arrow keys stay on frame stepping, which is why panning uses I J K L.
+**Annotations.** Pick a tool and drag on the frame. A text box takes its text size from the height you drag (or click for a default box), then you type the label in the options bar and press Enter. It defaults to black on a white box; untick **White box** for text straight on the image. [ and ] resize the selected text box, or change the line width of the selected shape. Select a mark with the Hand tool (or in the list) to move it, recolour it or delete it. What you see is what is saved: the preview is drawn by the same renderer (`annotations.render`, no Qt) that writes the file. Untick **Burn in annotations** to save a clean frame. Marks are kept per frame for the session; they are not saved to disk except through the frames you save.
+
+**Metadata page (Ctrl+3).** Summary cards: file (path, size, modification time, **MD5 / SHA-1 / SHA-256** computed in the background on open), recording (start, end and how they were derived; device make / model / OS from the container tags; GPS location with an OpenStreetMap link when the phone recorded one), video stream (displayed vs stored size and rotation, frame rate with **CFR/VFR**, frame count, bit rate, pixel format, colour), audio stream and container. On the right, every ffprobe field in a tree with a filter box. **Copy report** puts a plain-text summary with hashes on the clipboard; **Export JSON…** writes the full ffprobe output plus hashes.
+
+**Cropping by zoom and pan.** Zoom in with `+` and pan with I J K L until the screen shows exactly the part you want, then press `V` (Crop to view) and Enter to save the crop. Fine-tune with Ctrl+I J K L first if needed. Plain arrow keys stay on frame stepping, which is why panning uses I J K L.
 
 The Time box accepts `HH:MM:SS.mmm`, `MM:SS`, plain seconds, or `f<frame>`.
 

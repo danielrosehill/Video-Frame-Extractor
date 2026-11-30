@@ -40,6 +40,7 @@ class Timeline(QWidget):
         self.offset = 0.0  # seconds at the left edge
         self._hover_x: float | None = None
         self._dragging = False
+        self.marks: dict[int, QColor] = {}  # frame index -> marker colour (annotated / saved frames)
 
     # -- model ------------------------------------------------------------------
     @property
@@ -55,6 +56,11 @@ class Timeline(QWidget):
     def set_peaks(self, peaks: np.ndarray | None) -> None:
         self.peaks = peaks
         self.peaks_state = "ready" if peaks is not None and len(peaks) else "absent"
+        self.update()
+
+    def set_marks(self, marks: dict[int, QColor]) -> None:
+        """Frames to flag with a small triangle under the ruler (e.g. annotated, saved)."""
+        self.marks = dict(marks)
         self.update()
 
     def set_position(self, frame: int) -> None:
@@ -216,6 +222,18 @@ class Timeline(QWidget):
             p.setPen(pal.placeholderText().color())
             text = {"loading": "reading audio…", "absent": "no audio"}.get(self.peaks_state, "")
             p.drawText(QRectF(0, RULER_H, w, h - RULER_H), Qt.AlignmentFlag.AlignCenter, text)
+
+        # frame markers (annotated / saved frames)
+        p.setPen(Qt.PenStyle.NoPen)
+        for f, color in self.marks.items():
+            mx = self._x(f / self.fps)
+            if -6 <= mx <= w + 6:
+                tri = QPainterPath()
+                tri.moveTo(mx, RULER_H)
+                tri.lineTo(mx - 5, RULER_H + 9)
+                tri.lineTo(mx + 5, RULER_H + 9)
+                tri.closeSubpath()
+                p.fillPath(tri, color)
 
         # hover line and playhead
         if self._hover_x is not None and not self._dragging:

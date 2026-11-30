@@ -1,6 +1,6 @@
 [project]
 name = "video-frame-extractor"
-version = "1.6"
+version = "1.7"
 description = "Desktop GUI to scrub a video frame by frame, magnify, and extract single frames or batches with a hashed manifest"
 readme = "README.md"
 license = "MIT"
@@ -9,6 +9,7 @@ dependencies = [
     "PySide6>=6.5",
     "opencv-python-headless>=4.8",
     "numpy>=1.24",
+    "pillow>=12.3.0",
 ]
 
 [project.scripts]

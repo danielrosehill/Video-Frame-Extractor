@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from . import __version__
+from . import annotations as annotate
 
 TOOL_NAME = "video-frame-extractor"
 MANIFEST_NAME = "manifest.json"
@@ -34,6 +35,16 @@ def sha256_file(path: Path, chunk: int = 4 * 1024 * 1024) -> str:
         while block := f.read(chunk):
             h.update(block)
     return h.hexdigest()
+
+
+def file_hashes(path: Path, chunk: int = 4 * 1024 * 1024) -> dict[str, str]:
+    """MD5, SHA-1 and SHA-256 in one read (forensic reports quote all three)."""
+    hs = {name: hashlib.new(name) for name in ("md5", "sha1", "sha256")}
+    with open(path, "rb") as f:
+        while block := f.read(chunk):
+            for h in hs.values():
+                h.update(block)
+    return {name: h.hexdigest() for name, h in hs.items()}
 
 
 def format_timecode(seconds: float) -> str:
@@ -159,7 +170,7 @@ class VideoSource:
         first = self.read_at(0)
         if first is not None:
             self.info.height, self.info.width = first.shape[:2]
-        self._sha: Future[str] = _hash_pool.submit(sha256_file, self.path)
+        self._sha: Future[dict[str, str]] = _hash_pool.submit(file_hashes, self.path)
 
     # -- metadata ---------------------------------------------------------
     def probe(self) -> dict:
@@ -194,6 +205,10 @@ class VideoSource:
 
     def sha256(self) -> str:
         """Source hash; computed in the background from open, blocks until done."""
+        return self._sha.result()["sha256"]
+
+    def hashes(self) -> dict[str, str]:
+        """{"md5", "sha1", "sha256"} of the source file; blocks until the background read is done."""
         return self._sha.result()
 
     def frame_to_seconds(self, index: int) -> float:
@@ -333,9 +348,11 @@ def clamp_crop(crop: Crop, width: int, height: int) -> Crop:
     return x, y, w, h
 
 
-def frame_filename(video: Path, index: int, fps: float, fmt: str, crop: Crop | None = None) -> str:
+def frame_filename(video: Path, index: int, fps: float, fmt: str, crop: Crop | None = None,
+                   annotated: bool = False) -> str:
     tc = format_timecode(index / fps).replace(":", "-")
     suffix = f"_crop{crop[0]}-{crop[1]}-{crop[2]}x{crop[3]}" if crop else ""
+    suffix += "_annotated" if annotated else ""
     return f"{video.stem}_f{index:07d}_t{tc}{suffix}.{fmt}"
 
 
@@ -384,7 +401,7 @@ class Manifest:
         )
 
     def add(self, file: Path, index: int, timestamp_s: float, crop: Crop | None = None,
-            caption: list[str] | None = None) -> None:
+            caption: list[str] | None = None, annotations: list[dict] | None = None) -> None:
         frames = [f for f in self.data["frames"] if f["file"] != file.name]
         entry = {
             "file": file.name,
@@ -397,6 +414,8 @@ class Manifest:
             entry["crop"] = {"x": crop[0], "y": crop[1], "w": crop[2], "h": crop[3]}
         if caption:
             entry["caption"] = caption
+        if annotations:
+            entry["annotations"] = annotations
         frames.append(entry)
         frames.sort(key=lambda f: f["frame_number"])
         self.data["frames"] = frames
@@ -466,15 +485,17 @@ def add_caption(img: np.ndarray, lines: list[str]) -> np.ndarray:
 
 def write_frame(
     source: VideoSource, frame: np.ndarray, index: int, out_dir: Path, fmt: str, crop: Crop | None = None,
-    caption: list[str] | None = None,
+    caption: list[str] | None = None, annotations: list[dict] | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
+    if annotations:  # drawn on the full frame, so the crop cuts through them like it cuts the picture
+        frame = annotate.render(frame, annotations)
     if crop:
         x, y, w, h = crop
         frame = frame[y : y + h, x : x + w]
     if caption:
         frame = add_caption(frame, caption)
-    path = out_dir / frame_filename(source.path, index, source.info.fps, fmt, crop)
+    path = out_dir / frame_filename(source.path, index, source.info.fps, fmt, crop, bool(annotations))
     if not cv2.imwrite(str(path), frame, IMAGE_FORMATS[fmt]):
         raise IOError(f"failed to write {path}")
     return path
@@ -482,9 +503,11 @@ def write_frame(
 
 def save_single(
     source: VideoSource, index: int, out_dir: Path | None = None, fmt: str = "png", crop: Crop | None = None,
-    overlay: bool = False,
+    overlay: bool = False, annotations: list[dict] | None = None,
 ) -> Path:
-    """Save one frame, or a crop of it, and record it in the manual manifest."""
+    """Save one frame, or a crop of it, and record it in the manual manifest.
+    `annotations` (see annotations.py) are burned in and recorded on the frame entry; the
+    file gets an `_annotated` suffix so it never replaces the clean save of the same frame."""
     frame = source.read_at(index)
     if frame is None:
         raise IOError(f"cannot decode frame {index}")
@@ -493,8 +516,9 @@ def save_single(
     out_dir = out_dir or default_output_dir(source.path, "manual")
     manifest = Manifest.open(out_dir, source, "manual", {"format": fmt})
     caption = evidence_lines(source, index, crop) if overlay else None
-    path = write_frame(source, frame, index, out_dir, fmt, crop, caption)
-    manifest.add(path, index, source.frame_to_seconds(index), crop, caption)
+    annotations = [dict(a) for a in annotations] if annotations else None
+    path = write_frame(source, frame, index, out_dir, fmt, crop, caption, annotations)
+    manifest.add(path, index, source.frame_to_seconds(index), crop, caption, annotations)
     manifest.save()
     return path
 

@@ -4,8 +4,10 @@ crop with aspect presets, save the current frame or crop, run batch extractions.
 from __future__ import annotations
 
 import argparse
+import copy
 import sys
 import threading
+from datetime import timedelta
 from pathlib import Path
 
 import cv2
@@ -15,6 +17,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QDesktopServices,
+    QFont,
     QIcon,
     QImage,
     QKeySequence,
@@ -26,12 +29,18 @@ from PySide6.QtGui import (
     QTransform,
 )
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
+    QButtonGroup,
     QCheckBox,
+    QColorDialog,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGraphicsPathItem,
     QGraphicsPixmapItem,
     QGraphicsRectItem,
@@ -43,7 +52,9 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -51,14 +62,15 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QStackedWidget,
     QTabWidget,
+    QTextBrowser,
     QToolButton,
-    QTreeWidget,
-    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from . import __version__, core, demo, projects, recent
+from . import annotations as annotate
+from .metadata_page import MetadataPage
 from .timeline import Timeline
 
 try:  # playback is optional: without Qt Multimedia the app still scrubs and saves
@@ -68,6 +80,23 @@ except ImportError:  # pragma: no cover
 
 VIDEO_FILTER = "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mts *.ts *.wmv *.flv *.3gp);;All files (*)"
 ACCENT = QColor(255, 204, 0)
+MARK_ANNOTATED = QColor(0, 200, 255)
+MARK_SAVED = QColor(60, 200, 90)
+
+# tool -> (glyph on the tool strip, shortcut key, how to use it)
+TOOL_INFO = {
+    "hand": ("✋", "H", "Drag to pan. Click a mark to select it, drag to move it."),
+    "crop": ("⛶", "C", "Drag a crop rectangle; drag inside it to move. Enter saves it."),
+    "arrow": ("➚", "A", "Drag from the tail to the point of the arrow."),
+    "ellipse": ("◯", "O", "Drag a circle or ellipse around the subject."),
+    "rect": ("▭", "R", "Drag an outline rectangle."),
+    "box": ("■", "D", "Drag a filled box (redaction or highlight)."),
+    "blur": ("▒", "B", "Drag over faces, plates or documents to pixelate and blur them."),
+    "text": ("T", "T", "Drag a box (its height sets the text size) or click, then type. [ ] resize."),
+}
+TOOL_NAMES = {"hand": "Hand", "crop": "Crop", **annotate.LABELS}
+SWATCHES = ("#ff2020", "#ffcc00", "#20d040", "#2080ff", "#ffffff", "#000000")
+DEFAULT_COLORS = {"arrow": "#ff2020", "ellipse": "#ff2020", "rect": "#ff2020", "box": "#000000", "text": "#000000"}
 
 
 def bgr_to_qimage(frame: np.ndarray) -> QImage:
@@ -111,12 +140,23 @@ class Loupe(QLabel):
         self.setPixmap(pm)
 
 
+TOOLS = ("hand", "crop") + annotate.KINDS
+
+
 class FrameView(QGraphicsView):
-    """Zoom (wheel, around cursor), pan (drag), fit / 1:1, loupe, crop rectangle."""
+    """Zoom (wheel, around cursor), pan (drag), fit / 1:1, loupe, crop rectangle, annotations.
+
+    The picture on screen is `annotate.render(base, anns)`: the same renderer that writes saved
+    files, so the preview is what gets saved. Shapes being drawn and the selection outline are
+    Qt items on top, never saved."""
 
     zoomChanged = Signal(float)
     cursorPixel = Signal(int, int)
     cropChanged = Signal(object)  # core.Crop | None
+    annotationsChanged = Signal()
+    selectionChanged = Signal(int)  # index into anns, -1 = none
+    aboutToChange = Signal()  # before an annotation edit, so the window can push an undo snapshot
+    textEditRequested = Signal()  # a text box was drawn or double-clicked
 
     def __init__(self):
         super().__init__()
@@ -134,6 +174,17 @@ class FrameView(QGraphicsView):
         pen.setWidth(2)
         self.crop_item.setPen(pen)
         self.scene().addItem(self.crop_item)
+        self.preview = QGraphicsPathItem()  # shape being drawn
+        self.preview.setZValue(10)
+        self.scene().addItem(self.preview)
+        self.sel_item = QGraphicsRectItem()  # selected annotation
+        sel_pen = QPen(QColor(0, 200, 255), 0, Qt.PenStyle.DashLine)
+        sel_pen.setCosmetic(True)
+        sel_pen.setWidth(2)
+        self.sel_item.setPen(sel_pen)
+        self.sel_item.setZValue(11)
+        self.sel_item.hide()
+        self.scene().addItem(self.sel_item)
         self.setBackgroundBrush(QColor(24, 24, 24))
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
@@ -144,11 +195,100 @@ class FrameView(QGraphicsView):
         self.loupe = Loupe(self.viewport())
         self.loupe_on = False
         self._last_pos: QPoint | None = None
-        # crop state
-        self.crop_mode = False
+        # tool, crop and annotation state
+        self.tool = "hand"
+        self.style_for = lambda kind: {"color": "#ff2020", "width": 6}  # set by the window
+        self.base: np.ndarray | None = None  # BGR frame without annotations
+        self.anns: list[dict] = []  # annotations of the frame on screen (owned by the window)
+        self.selected = -1
         self.aspect: tuple[float, float] | None = None
         self.crop: QRectF | None = None
         self._drag: tuple[str, QPointF, QRectF | None] | None = None  # (kind, anchor, rect at start)
+
+    # -- frame + annotations -------------------------------------------------
+    def show_frame(self, frame: np.ndarray, anns: list[dict]) -> None:
+        """Show a decoded frame and the annotations that belong to it."""
+        self.base, self.anns = frame, anns
+        self.selected = -1
+        self.refresh()
+        self.selectionChanged.emit(-1)
+
+    def refresh(self) -> None:
+        if self.base is None:
+            return
+        self.set_image(bgr_to_qimage(annotate.render(self.base, self.anns)))
+        self._update_selection()
+
+    def select(self, i: int) -> None:
+        self.selected = i if 0 <= i < len(self.anns) else -1
+        self._update_selection()
+        self.selectionChanged.emit(self.selected)
+
+    def selected_ann(self) -> dict | None:
+        return self.anns[self.selected] if 0 <= self.selected < len(self.anns) else None
+
+    def _update_selection(self) -> None:
+        a = self.selected_ann()
+        if a is None:
+            self.sel_item.hide()
+            return
+        x, y, w, h = annotate.bounds(a)
+        self.sel_item.setRect(QRectF(x - 3, y - 3, w + 6, h + 6))
+        self.sel_item.show()
+
+    def delete_selected(self) -> bool:
+        if self.selected_ann() is None:
+            return False
+        self.aboutToChange.emit()
+        del self.anns[self.selected]
+        self.select(-1)
+        self.refresh()
+        self.annotationsChanged.emit()
+        return True
+
+    def hit(self, sp: QPointF) -> int:
+        """Topmost annotation under scene point sp, or -1."""
+        tol = 6 / max(self.zoom(), 0.01)
+        for i in range(len(self.anns) - 1, -1, -1):
+            x, y, w, h = annotate.bounds(self.anns[i])
+            if QRectF(x - tol, y - tol, w + 2 * tol, h + 2 * tol).contains(sp):
+                return i
+        return -1
+
+    def set_tool(self, tool: str) -> None:
+        self.tool = tool
+        self._drag = None
+        self.preview.setPath(QPainterPath())
+        hand = tool == "hand"
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag if hand else QGraphicsView.DragMode.NoDrag)
+        self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if hand else Qt.CursorShape.CrossCursor)
+
+    @property
+    def crop_mode(self) -> bool:
+        return self.tool == "crop"
+
+    def cancel_drag(self) -> bool:
+        if self._drag is None:
+            return False
+        kind, _, start = self._drag
+        if kind == "ann-move" and self.selected_ann() is not None:
+            self.anns[self.selected] = start
+            self.refresh()
+        self._drag = None
+        self.preview.setPath(QPainterPath())
+        return True
+
+    def _preview_path(self, kind: str, a: QPointF, b: QPointF) -> QPainterPath:
+        path = QPainterPath()
+        r = QRectF(a, b).normalized()
+        if kind == "arrow":
+            path.moveTo(a)
+            path.lineTo(b)
+        elif kind == "ellipse":
+            path.addEllipse(r)
+        else:
+            path.addRect(r)
+        return path
 
     # -- image / zoom ------------------------------------------------------
     def set_image(self, image: QImage) -> None:
@@ -236,11 +376,6 @@ class FrameView(QGraphicsView):
             self.set_crop(self._fit_inside(self.crop.translated(dx, dy)))
 
     # -- crop --------------------------------------------------------------
-    def set_crop_mode(self, on: bool) -> None:
-        self.crop_mode = on
-        self.setDragMode(QGraphicsView.DragMode.NoDrag if on else QGraphicsView.DragMode.ScrollHandDrag)
-        self.viewport().setCursor(Qt.CursorShape.CrossCursor if on else Qt.CursorShape.OpenHandCursor)
-
     def set_aspect(self, aspect: tuple[float, float] | None) -> None:
         self.aspect = aspect
         if self.crop is not None and aspect:
@@ -302,18 +437,48 @@ class FrameView(QGraphicsView):
         return QRectF(a, QPointF(a.x() + dx, a.y() + dy)).normalized()
 
     # -- mouse -------------------------------------------------------------
+    def _clamp(self, sp: QPointF) -> QPointF:
+        b = self._bounds()
+        return QPointF(max(b.left(), min(sp.x(), b.right())), max(b.top(), min(sp.y(), b.bottom())))
+
     def mousePressEvent(self, e):
-        if self.crop_mode and self.image is not None and e.button() == Qt.MouseButton.LeftButton:
-            sp = self.mapToScene(e.position().toPoint())
+        if self.image is None or e.button() != Qt.MouseButton.LeftButton or self.base is None and self.tool != "crop":
+            super().mousePressEvent(e)
+            return
+        sp = self.mapToScene(e.position().toPoint())
+        if self.tool != "crop":
+            i = self.hit(sp)
+            # hand: click an annotation to select and drag it; drawing tools: drag the selected one
+            if i >= 0 and (self.tool == "hand" or i == self.selected):
+                self.select(i)
+                self.aboutToChange.emit()
+                self._drag = ("ann-move", sp, dict(self.anns[i]))
+                self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+                return
+            if self.tool == "hand":
+                if self.selected >= 0:
+                    self.select(-1)
+                super().mousePressEvent(e)
+                return
+            self._drag = ("draw", self._clamp(sp), None)
+            return
+        if self.crop_mode:
             if self.crop is not None and self.crop.contains(sp):
                 self._drag = ("move", sp, QRectF(self.crop))
                 self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
             else:
-                b = self._bounds()
-                sp = QPointF(max(b.left(), min(sp.x(), b.right())), max(b.top(), min(sp.y(), b.bottom())))
-                self._drag = ("new", sp, None)
+                self._drag = ("new", self._clamp(sp), None)
             return
         super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        sp = self.mapToScene(e.position().toPoint())
+        i = self.hit(sp) if self.base is not None else -1
+        if i >= 0 and self.anns[i]["kind"] == "text":
+            self.select(i)
+            self.textEditRequested.emit()
+            return
+        super().mouseDoubleClickEvent(e)
 
     def mouseMoveEvent(self, e):
         self._last_pos = e.position().toPoint()
@@ -324,6 +489,22 @@ class FrameView(QGraphicsView):
                 r = QRectF(start)
                 r.translate(sp - anchor)
                 self.set_crop(self._fit_inside(r))
+            elif kind == "ann-move":
+                d = sp - anchor
+                a = dict(start)
+                for k in ("x1", "x2"):
+                    a[k] = round(start[k] + d.x())
+                for k in ("y1", "y2"):
+                    a[k] = round(start[k] + d.y())
+                self.anns[self.selected] = a
+                self.refresh()
+            elif kind == "draw":
+                style = self.style_for(self.tool)
+                pen = QPen(QColor(style.get("color", "#00c8ff")), 0, Qt.PenStyle.DashLine)
+                pen.setCosmetic(True)
+                pen.setWidth(2)
+                self.preview.setPen(pen)
+                self.preview.setPath(self._preview_path(self.tool, anchor, self._clamp(sp)))
             else:
                 self.set_crop(self._rect_from_drag(anchor, sp))
         else:
@@ -332,10 +513,46 @@ class FrameView(QGraphicsView):
 
     def mouseReleaseEvent(self, e):
         if self._drag:
+            kind, anchor, start = self._drag
             self._drag = None
-            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+            if kind == "draw":
+                self.preview.setPath(QPainterPath())
+                self._finish_shape(anchor, self._clamp(self.mapToScene(e.position().toPoint())))
+            elif kind == "ann-move":
+                self.annotationsChanged.emit()
+                self._update_selection()
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self.tool == "hand" else Qt.CursorShape.CrossCursor)
             return
         super().mouseReleaseEvent(e)
+
+    def _finish_shape(self, a: QPointF, b: QPointF) -> None:
+        kind = self.tool
+        tiny = 4 / max(self.zoom(), 0.01)
+        w, h = abs(b.x() - a.x()), abs(b.y() - a.y())
+        if kind == "text":
+            ann = {"kind": "text", "text": "", **self.style_for("text")}
+            if w < tiny and h < tiny:  # a click: the size set in the options bar, else one for this image
+                h = max(24, self._bounds().height() / 18)
+                ann["size"] = ann.get("size") or annotate.default_text_size(int(h))
+                b = QPointF(a.x() + h * 6, a.y() + h)
+            else:  # a dragged box: its height sets the text size (T-15)
+                ann["size"] = annotate.default_text_size(int(h))
+        elif kind == "arrow":
+            if (w * w + h * h) ** 0.5 < tiny * 2:
+                return
+            ann = {"kind": kind, **self.style_for(kind)}
+        else:
+            if w < tiny or h < tiny:
+                return
+            ann = {"kind": kind, **self.style_for(kind)}
+        ann.update(x1=round(a.x()), y1=round(a.y()), x2=round(b.x()), y2=round(b.y()))
+        self.aboutToChange.emit()
+        self.anns.append(ann)
+        self.refresh()
+        self.select(len(self.anns) - 1)
+        self.annotationsChanged.emit()
+        if kind == "text":
+            self.textEditRequested.emit()
 
     def leaveEvent(self, e):
         self.loupe.hide()
@@ -433,12 +650,22 @@ class MainWindow(QMainWindow):
 
         self.view = FrameView()
         self.view.zoomChanged.connect(self._show_zoom)
-        self.view.cursorPixel.connect(lambda x, y: self.pixel_label.setText(f"px {x},{y}"))
+        self.view.cursorPixel.connect(self._show_pixel)
         self.view.cropChanged.connect(self._crop_changed)
+        self.view.style_for = self._style_for
+        self.view.aboutToChange.connect(self._push_undo)
+        self.view.annotationsChanged.connect(self._annotations_changed)
+        self.view.selectionChanged.connect(self._selection_changed)
+        self.view.textEditRequested.connect(self._edit_text)
+        self.ann_store: dict[int, list[dict]] = {}  # frame index -> annotations (this session, this clip)
+        self.undo_stack: list[tuple[int, list[dict]]] = []
+        self.saved_frames: set[int] = set()
+        self._rec = None  # (recording start, basis) of the open clip
 
         # -- bottom transport bar -----------------------------------------
         self.timeline = Timeline(ACCENT)
-        self.timeline.setToolTip("Click or drag to scrub · wheel: scroll · Ctrl+wheel: zoom · double-click: whole clip")
+        self.timeline.setToolTip("Click or drag to scrub · wheel: scroll · Ctrl+wheel: zoom · double-click: whole clip\n"
+                                 "Markers: cyan = annotated frame, green = saved frame")
         self.timeline.seekRequested.connect(self._slider_moved)
         self.peaks_loader = PeaksLoader(self)
         self.peaks_loader.done.connect(self._peaks_loaded)
@@ -447,13 +674,16 @@ class MainWindow(QMainWindow):
         self.decode_timer.timeout.connect(self._decode_pending)
         self.frame_spin = QSpinBox()
         self.frame_spin.setKeyboardTracking(False)
+        self.frame_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.frame_spin.setMinimumWidth(70)
+        self.frame_spin.setToolTip("Type a frame number and press Enter (G jumps here)")
         self.frame_spin.valueChanged.connect(self.goto)
         self.time_edit = QLineEdit()
         self.time_edit.setFixedWidth(110)
-        self.time_edit.setToolTip("Type a time (HH:MM:SS.mmm, MM:SS, seconds) or f<frame> and press Enter")
+        self.time_edit.setToolTip("Type a time (HH:MM:SS.mmm, MM:SS, seconds) or f<frame> and press Enter (Ctrl+G jumps here)")
         self.time_edit.returnPressed.connect(self._time_entered)
-        # Hand focus back to the frame view once a value is entered, or the zoom/pan
-        # keys (+ - I J K L) would be typed into the box instead.
+        # Hand focus back to the frame view once a value is entered, or the single-key
+        # shortcuts would be typed into the box instead.
         self.frame_spin.editingFinished.connect(lambda: self.view.setFocus())
         self.time_edit.returnPressed.connect(lambda: self.view.setFocus())
         self.total_label = QLabel("")
@@ -461,8 +691,6 @@ class MainWindow(QMainWindow):
         self.pixel_label = QLabel("")
 
         nav = QHBoxLayout()
-        nav.addWidget(_button("Open…", self.open_dialog, "Ctrl+O, or drop a video on the window"))
-        nav.addSpacing(12)
         self.play_btn = _button("▶ Play", self.toggle_play, "Space · pausing lands on the exact frame")
         self.play_btn.setMinimumWidth(90)
         self.mute_btn = _button("Mute", self.toggle_mute, "Ctrl+M · mute playback audio", True)
@@ -471,8 +699,8 @@ class MainWindow(QMainWindow):
         nav.addSpacing(12)
         nav.addWidget(_button("−10 s", lambda: self.step_seconds(-10), "Ctrl+Left"))
         nav.addWidget(_button("−1 s", lambda: self.step_seconds(-1), "Shift+Left"))
-        nav.addWidget(_button("◀ −1", lambda: self.step(-1), "Left"))
-        nav.addWidget(_button("+1 ▶", lambda: self.step(1), "Right"))
+        nav.addWidget(_button("◀ −1f", lambda: self.step(-1), "Left or ,"))
+        nav.addWidget(_button("+1f ▶", lambda: self.step(1), "Right or ."))
         nav.addWidget(_button("+1 s", lambda: self.step_seconds(1), "Shift+Right"))
         nav.addWidget(_button("+10 s", lambda: self.step_seconds(10), "Ctrl+Right"))
         nav.addSpacing(12)
@@ -484,86 +712,241 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.time_edit)
         nav.addStretch()
 
-        left = QWidget()
-        ll = QVBoxLayout(left)
+        # -- tool strip (left of the frame) -----------------------------------
+        self.tool_group = QButtonGroup(self)
+        self.tool_group.setExclusive(True)
+        self.tool_buttons: dict[str, QToolButton] = {}
+        strip = QFrame()
+        strip.setFrameShape(QFrame.Shape.StyledPanel)
+        sl = QVBoxLayout(strip)
+        sl.setContentsMargins(3, 3, 3, 3)
+        sl.setSpacing(2)
+        for tool in TOOLS:
+            glyph, key, tip = TOOL_INFO[tool]
+            b = QToolButton()
+            b.setText(f"{glyph}\n{key}")
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setFixedSize(50, 54)
+            b.setStyleSheet("QToolButton { font-size: 17px; } QToolButton:checked { background: #ffcc00; color: black; }")
+            b.setToolTip(f"<b>{TOOL_NAMES[tool]}</b> ({key})<br>{tip}")
+            b.clicked.connect(lambda _=False, t=tool: self.set_tool(t))
+            self.tool_group.addButton(b)
+            self.tool_buttons[tool] = b
+            sl.addWidget(b)
+            if tool == "crop":
+                line = QFrame()
+                line.setFrameShape(QFrame.Shape.HLine)
+                sl.addWidget(line)
+        sl.addStretch()
+        self.tool_buttons["hand"].setChecked(True)
+
+        # -- options bar (above the frame): settings for the active tool + view controls --
+        self.tool_title = QLabel()
+        self.tool_title.setMinimumWidth(90)
+        # crop options
+        self.aspect_group = QButtonGroup(self)
+        self.aspect_free = self._opt_button("Free", "Any shape")
+        self.aspect_clip = self._opt_button("Clip", "The clip's own aspect ratio")
+        self.aspect_ratio = self._opt_button("16:9 ▾", "A standard ratio (click to choose)")
+        ratio_menu = QMenu(self)
+        for name, val in core.ASPECT_PRESETS.items():
+            if isinstance(val, tuple):
+                ratio_menu.addAction(name, lambda n=name: self._choose_ratio(n))
+        self.aspect_ratio.setMenu(ratio_menu)
+        self.aspect_ratio.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self._ratio_name = "16:9"
+        for b in (self.aspect_free, self.aspect_clip, self.aspect_ratio):
+            b.setCheckable(True)
+            self.aspect_group.addButton(b)
+        self.aspect_free.setChecked(True)
+        self.aspect_group.buttonClicked.connect(lambda _b: self._aspect_from_buttons())
+        self.crop_label = QLabel("No crop")
+        crop_opts = [QLabel("Aspect"), self.aspect_free, self.aspect_clip, self.aspect_ratio,
+                     self._opt_button("Crop to view  V", "Crop to what is on screen: zoom and pan to frame it, then Enter",
+                                      self.view.crop_to_view),
+                     self._opt_button("Clear", "Remove the crop (Esc)", lambda: self.view.set_crop(None)),
+                     self.crop_label]
+        # annotation options
+        self.color_group = QButtonGroup(self)
+        self.swatches: dict[str, QToolButton] = {}
+        for c in SWATCHES:
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setFixedSize(22, 22)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setStyleSheet(f"QToolButton {{ background: {c}; border: 1px solid #777; }}"
+                            f"QToolButton:checked {{ border: 3px solid #00c8ff; }}")
+            b.setToolTip(c)
+            b.clicked.connect(lambda _=False, c=c: self._set_color(c))
+            self.color_group.addButton(b)
+            self.swatches[c] = b
+        self.more_color = self._opt_button("…", "Other colour", self._pick_color)
+        self.width_spin = QSpinBox()
+        self.width_spin.setRange(1, 80)
+        self.width_spin.setSuffix(" px")
+        self.width_spin.setToolTip("Line width in source pixels ([ and ] change it)")
+        self.width_spin.valueChanged.connect(lambda v: self._set_style("width", v))
+        self.text_edit = QLineEdit()
+        self.text_edit.setPlaceholderText("Type the label, Enter to finish")
+        self.text_edit.setMinimumWidth(200)
+        self.text_edit.setMaximumWidth(360)
+        self.text_edit.textEdited.connect(self._text_typed)
+        self.text_edit.returnPressed.connect(self._text_done)
+        self.size_spin = QSpinBox()
+        self.size_spin.setRange(6, 600)
+        self.size_spin.setSuffix(" px")
+        self.size_spin.setToolTip("Text size of the selected box, in source pixels ([ and ] change it)")
+        self.size_spin.valueChanged.connect(lambda v: self._set_style("size", v))
+        self.bg_chk = QCheckBox("White box")
+        self.bg_chk.setChecked(True)
+        self.bg_chk.setToolTip("Black-on-white label (off: text straight on the image)")
+        self.bg_chk.toggled.connect(lambda on: self._set_style("background", on))
+        self.width_lbl, self.size_lbl, self.color_lbl = QLabel("Width"), QLabel("Size"), QLabel("Colour")
+        self.ann_opts = [self.color_lbl, *self.swatches.values(), self.more_color, self.width_lbl, self.width_spin,
+                         self.text_edit, self.size_lbl, self.size_spin, self.bg_chk]
+        self.hand_hint = QLabel("Drag to pan · wheel to zoom · click a mark to select, drag to move, Del to delete")
+        self.hand_hint.setStyleSheet("color: palette(placeholder-text);")
+        # view controls (always shown, right)
+        self.loupe_btn = self._opt_button("Magnifier  M", "Loupe under the cursor · Shift+wheel or Shift+[ ] change it",
+                                          self.toggle_loupe)
+        self.loupe_btn.setCheckable(True)
+        view_opts = [self._opt_button("Fit  F", "Fit the whole frame in the window (follows window size)", self.view.fit),
+                     self._opt_button("1:1", "One screen pixel per source pixel (1)", lambda: self.view.set_zoom(1.0)),
+                     self._opt_button("−", "Zoom out (−)", lambda: self.view.zoom_by(1 / 1.25)),
+                     self._opt_button("+", "Zoom in (+)", lambda: self.view.zoom_by(1.25)),
+                     self.loupe_btn]
+        opts = QFrame()
+        opts.setFrameShape(QFrame.Shape.StyledPanel)
+        ol = QHBoxLayout(opts)
+        ol.setContentsMargins(6, 3, 6, 3)
+        ol.addWidget(self.tool_title)
+        self.crop_opts, self.view_opts = crop_opts, view_opts
+        for w in crop_opts + self.ann_opts + [self.hand_hint]:
+            ol.addWidget(w)
+        ol.addStretch()
+        for w in view_opts:
+            ol.addWidget(w)
+        self.tool_colors = dict(DEFAULT_COLORS)
+        self.tool_style = {"width": 6, "size": 0, "background": True}
+
+        frame_area = QWidget()
+        fa = QGridLayout(frame_area)
+        fa.setContentsMargins(0, 0, 0, 0)
+        fa.setSpacing(4)
+        fa.addWidget(opts, 0, 0, 1, 2)
+        fa.addWidget(strip, 1, 0)
+        fa.addWidget(self.view, 1, 1)
+        fa.setRowStretch(1, 1)
+        fa.setColumnStretch(1, 1)
+
+        examine_left = QWidget()
+        ll = QVBoxLayout(examine_left)
         ll.setContentsMargins(0, 0, 0, 0)
-        self.stack = QStackedWidget()
-        self.welcome = self._welcome_page()
-        self.stack.addWidget(self.welcome)
-        self.stack.addWidget(self.view)
-        ll.addWidget(self.stack, 1)
+        ll.addWidget(frame_area, 1)
         ll.addWidget(self.timeline)
         ll.addLayout(nav)
 
-        # -- sidebar: Save -------------------------------------------------
-        self.save_btn = _button("Save frame", self.save_current, "S: the whole frame at source resolution")
-        self.save_btn.setStyleSheet("font-weight: bold; padding: 6px;")
-        self.save_crop_btn = _button("Save crop", self.save_crop, "Shift+S: only the crop rectangle")
-        self.save_crop_btn.setStyleSheet("font-weight: bold; padding: 6px;")
+        # -- right panel: position readout ------------------------------------
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        big = QFont(mono)
+        big.setPointSizeF(big.pointSizeF() * 1.5 if big.pointSizeF() > 0 else 14)
+        big.setBold(True)
+        self.ro_frame, self.ro_time, self.ro_rec, self.ro_px = QLabel("–"), QLabel("–"), QLabel("–"), QLabel("–")
+        for lab in (self.ro_frame, self.ro_time):
+            lab.setFont(big)
+        for lab in (self.ro_rec, self.ro_px):
+            lab.setFont(mono)
+            lab.setWordWrap(True)
+        for lab in (self.ro_frame, self.ro_time, self.ro_rec, self.ro_px):
+            lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.ro_rec.setToolTip("Wall-clock time of this frame: recording start from the clip's metadata + time into clip")
+        pos_box = QGroupBox("Position")
+        pf = QFormLayout(pos_box)
+        pf.addRow("Frame", self.ro_frame)
+        pf.addRow("Time", self.ro_time)
+        pf.addRow("Recorded", self.ro_rec)
+        pf.addRow("Cursor", self.ro_px)
+
+        # -- right panel: save ------------------------------------------------------
+        self.save_btn = _button("Save frame   ⏎", self.save_smart,
+                                "Enter or Ctrl+S: saves the crop if one is drawn, else the whole frame,\n"
+                                "with this frame's annotations burned in")
+        self.save_btn.setStyleSheet("font-weight: bold; padding: 8px;")
+        self.save_full_btn = _button("Full frame  ⇧⏎", self.save_current, "Shift+Enter (or S): the whole frame, ignoring the crop")
+        self.save_view_btn = _button("View  Ctrl+⏎", self.save_view, "Ctrl+Enter: exactly the zoomed-in part on screen")
         self.format_combo = QComboBox()
         self.format_combo.addItems(["png", "jpg", "tiff"])
+        self.format_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.format_combo.setToolTip("png/tiff are lossless; jpg is quality 95")
         self.out_label = QLabel()
         self.out_label.setWordWrap(True)
         self.out_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.out_label.setStyleSheet("color: palette(placeholder-text);")
-        save_box = QGroupBox("Save")
-        sg = QGridLayout(save_box)
-        sg.addWidget(self.save_btn, 0, 0)
-        sg.addWidget(self.save_crop_btn, 0, 1)
-        sg.addWidget(QLabel("Format"), 1, 0)
-        sg.addWidget(self.format_combo, 1, 1)
-        sg.addWidget(_button("Output folder…", self.choose_out), 2, 0)
-        sg.addWidget(_button("Open folder", self.open_out), 2, 1)
-        sg.addWidget(_button("Use default folder", self.reset_out, "<video>_frames/<mode>/ next to the video"), 3, 0, 1, 2)
-        sg.addWidget(self.out_label, 4, 0, 1, 2)
-        self.save_view_btn = _button("Save view", self.save_view,
-                                     "Ctrl+Enter · save exactly the zoomed-in part on screen")
-        self.save_view_btn.setStyleSheet("font-weight: bold; padding: 6px;")
-        sg.addWidget(self.save_view_btn, 5, 0, 1, 2)
         self.overlay_chk = QCheckBox("Evidence caption (E)")
+        self.overlay_chk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.overlay_chk.setToolTip(
             "Adds a strip under each saved image: file, frame / total, time into clip, recording time,\n"
             "crop region, source SHA-256 and extraction time. Recorded in manifest.json.")
         self.overlay_chk.setChecked(self.settings.overlay)
         self.overlay_chk.toggled.connect(self._overlay_toggled)
-        sg.addWidget(self.overlay_chk, 6, 0, 1, 2)
+        self.burn_chk = QCheckBox("Burn in annotations")
+        self.burn_chk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.burn_chk.setChecked(True)
+        self.burn_chk.setToolTip("Draw this frame's annotations on the saved image (file gets an _annotated suffix;\n"
+                                 "each mark is listed in manifest.json). Off: save the clean frame.")
+        save_box = QGroupBox("Save")
+        sg = QGridLayout(save_box)
+        sg.addWidget(self.save_btn, 0, 0, 1, 2)
+        sg.addWidget(self.save_full_btn, 1, 0)
+        sg.addWidget(self.save_view_btn, 1, 1)
+        sg.addWidget(self.overlay_chk, 2, 0, 1, 2)
+        sg.addWidget(self.burn_chk, 3, 0, 1, 2)
+        sg.addWidget(QLabel("Format"), 4, 0)
+        sg.addWidget(self.format_combo, 4, 1)
+        sg.addWidget(_button("Output folder…", self.choose_out), 5, 0)
+        sg.addWidget(_button("Open folder", self.open_out), 5, 1)
+        sg.addWidget(_button("Use default folder", self.reset_out, "<video>_frames/<mode>/ next to the video, or the project"), 6, 0, 1, 2)
+        sg.addWidget(self.out_label, 7, 0, 1, 2)
 
-        # -- sidebar: View -------------------------------------------------
-        self.loupe_btn = _button("Magnifier", self.toggle_loupe, "M · Shift+wheel changes magnification", True)
-        view_box = QGroupBox("View")
-        vg = QGridLayout(view_box)
-        vg.addWidget(_button("Fit", self.view.fit, "F"), 0, 0)
-        vg.addWidget(_button("1:1", lambda: self.view.set_zoom(1.0), "1 · one screen pixel per source pixel"), 0, 1)
-        vg.addWidget(_button("Zoom −", lambda: self.view.zoom_by(1 / 1.25), "−"), 1, 0)
-        vg.addWidget(_button("Zoom +", lambda: self.view.zoom_by(1.25), "+ or ="), 1, 1)
-        vg.addWidget(self.loupe_btn, 2, 0, 1, 2)
-        hint = QLabel("Wheel or + / −: zoom · drag or I J K L: pan (Shift: bigger steps)")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: palette(placeholder-text);")
-        vg.addWidget(hint, 3, 0, 1, 2)
+        # -- right panel: annotations on this frame ------------------------------------
+        self.ann_list = QListWidget()
+        self.ann_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.ann_list.currentRowChanged.connect(lambda r: self.view.select(r) if r != self.view.selected else None)
+        self.ann_list.itemDoubleClicked.connect(lambda _i: self._edit_text())
+        ann_box = QGroupBox("Annotations on this frame")
+        ag = QGridLayout(ann_box)
+        ag.addWidget(self.ann_list, 0, 0, 1, 3)
+        ag.addWidget(_button("Delete", self.delete_annotation, "Del: the selected mark"), 1, 0)
+        ag.addWidget(_button("Clear frame", self.clear_annotations, "Remove every mark on this frame"), 1, 1)
+        ag.addWidget(_button("Undo", self.undo, "Ctrl+Z"), 1, 2)
+        ann_hint = QLabel("Marks belong to the frame they are drawn on. Tools: A arrow, O ellipse, R rectangle, "
+                          "D filled box, B blur, T text. [ ] size.")
+        ann_hint.setWordWrap(True)
+        ann_hint.setStyleSheet("color: palette(placeholder-text);")
+        ag.addWidget(ann_hint, 2, 0, 1, 3)
 
-        # -- sidebar: Crop -------------------------------------------------
-        self.crop_btn = _button("Draw crop", self.toggle_crop_mode, "C · drag on the image; drag inside to move", True)
-        self.aspect_combo = QComboBox()
-        for name in core.ASPECT_PRESETS:
-            self.aspect_combo.addItem(name)
-        self.aspect_combo.setToolTip("Free, the clip's own ratio, or a standard ratio")
-        self.aspect_combo.currentTextChanged.connect(self._aspect_changed)
-        self.crop_label = QLabel("No crop")
-        self.batch_crop_chk = QCheckBox("Apply crop to batches")
-        crop_box = QGroupBox("Crop")
-        cg = QGridLayout(crop_box)
-        cg.addWidget(self.crop_btn, 0, 0)
-        cg.addWidget(_button("Clear", lambda: self.view.set_crop(None), "Esc"), 0, 1)
-        cg.addWidget(QLabel("Aspect"), 1, 0)
-        cg.addWidget(self.aspect_combo, 1, 1)
-        cg.addWidget(_button("Crop to view", self.view.crop_to_view,
-                             "V · crop to what is on screen: zoom and pan to frame it, then Shift+S"), 2, 0, 1, 2)
-        cg.addWidget(self.crop_label, 3, 0, 1, 2)
-        cg.addWidget(self.batch_crop_chk, 4, 0, 1, 2)
+        side = QWidget()
+        sdl = QVBoxLayout(side)
+        sdl.setContentsMargins(0, 0, 0, 0)
+        for b in (pos_box, save_box, ann_box):
+            sdl.addWidget(b)
+        sdl.addStretch()
+        side_scroll = QScrollArea()
+        side_scroll.setWidget(side)
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        side_scroll.setFixedWidth(330)
 
-        # -- sidebar: Batch ------------------------------------------------
+        examine = QWidget()
+        el = QHBoxLayout(examine)
+        el.setContentsMargins(4, 4, 4, 0)
+        el.addWidget(examine_left, 1)
+        el.addWidget(side_scroll)
+
+        # -- Batch page ------------------------------------------------------------
         self.mode_combo = QComboBox()
         for key, label in core.BATCH_MODES.items():
             self.mode_combo.addItem(label, key)
@@ -584,6 +967,7 @@ class MainWindow(QMainWindow):
         self.cancel_btn = _button("Cancel", self.cancel_batch)
         self.cancel_btn.setEnabled(False)
         self.progress = QProgressBar()
+        self.batch_crop_chk = QCheckBox("Apply the crop drawn on the Examine page")
         batch_box = QGroupBox("Batch extract")
         form = QFormLayout(batch_box)
         form.addRow(self.mode_combo)
@@ -599,92 +983,48 @@ class MainWindow(QMainWindow):
         form.addRow("To frame", e_row)
         self.seed_row_label = QLabel("Seed")
         form.addRow(self.seed_row_label, self.seed_spin)
+        form.addRow(self.batch_crop_chk)
         run_row = QHBoxLayout()
         run_row.addWidget(self.run_btn)
         run_row.addWidget(self.cancel_btn)
         form.addRow(run_row)
         form.addRow(self.progress)
         form.addRow(self.count_label)
+        batch_note = QLabel("Batches use the format, output folder and evidence caption set on the Examine page. "
+                            "Annotations are not applied to batches. Each batch writes manifest.json with hashes.")
+        batch_note.setWordWrap(True)
+        batch_note.setStyleSheet("color: palette(placeholder-text);")
+        form.addRow(batch_note)
+        batch_page = QWidget()
+        bl = QHBoxLayout(batch_page)
+        bl.addStretch()
+        bcol = QVBoxLayout()
+        bcol.addWidget(batch_box)
+        bcol.addStretch()
+        batch_box.setMinimumWidth(480)
+        bl.addLayout(bcol)
+        bl.addStretch()
 
-        def page(*boxes):
-            w = QWidget()
-            pl = QVBoxLayout(w)
-            for b in boxes:
-                pl.addWidget(b)
-            pl.addStretch()
-            sc = QScrollArea()
-            sc.setWidget(w)
-            sc.setWidgetResizable(True)
-            sc.setFrameShape(QScrollArea.Shape.NoFrame)
-            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            return sc
+        # -- Metadata page ------------------------------------------------------------
+        self.meta_page = MetadataPage()
 
-        self.meta_tree = QTreeWidget()
-        self.meta_tree.setHeaderLabels(["Field", "Value"])
-        self.meta_tree.setColumnWidth(0, 130)
-        self.meta_tree.setAlternatingRowColors(True)
-        self.sha_timer = QTimer(self, interval=500)
-        self.sha_timer.timeout.connect(self._poll_sha)
-        scroll = QTabWidget()
-        scroll.addTab(page(save_box, view_box, crop_box), "Frame")
-        scroll.addTab(page(batch_box), "Batch")
-        scroll.addTab(self.meta_tree, "Metadata")
-        scroll.setFixedWidth(340)
-        self.side_tabs = scroll
+        self.pages = QTabWidget()
+        self.pages.setDocumentMode(True)
+        self.pages.addTab(examine, "Examine  (Ctrl+1)")
+        self.pages.addTab(batch_page, "Batch  (Ctrl+2)")
+        self.pages.addTab(self.meta_page, "Metadata  (Ctrl+3)")
+        self.pages.currentChanged.connect(lambda i: self.view.setFocus() if i == 0 else None)
 
-        central = QWidget()
-        lay = QHBoxLayout(central)
-        lay.addWidget(left, 1)
-        lay.addWidget(scroll)
-        self.setCentralWidget(central)
+        self.stack = QStackedWidget()
+        self.welcome = self._welcome_page()
+        self.stack.addWidget(self.welcome)
+        self.stack.addWidget(self.pages)
+        self.setCentralWidget(self.stack)
         self.statusBar().addPermanentWidget(self.pixel_label)
         self.statusBar().addPermanentWidget(self.zoom_label)
 
-        keys = {
-            "Left": lambda: self.step(-1),
-            ",": lambda: self.step(-1),
-            "Right": lambda: self.step(1),
-            ".": lambda: self.step(1),
-            "Shift+Left": lambda: self.step_seconds(-1),
-            "Shift+Right": lambda: self.step_seconds(1),
-            "Ctrl+Left": lambda: self.step_seconds(-10),
-            "Ctrl+Right": lambda: self.step_seconds(10),
-            "Home": lambda: self.goto(0),
-            "End": lambda: self.goto(10**9),
-            "S": self.save_current,
-            "Shift+S": self.save_crop,
-            "C": self.toggle_crop_mode,
-            "Esc": lambda: self.view.set_crop(None),
-            "M": self.toggle_loupe,
-            "F": self.view.fit,
-            "1": lambda: self.view.set_zoom(1.0),
-            "Ctrl+O": self.open_dialog,
-            # zoom around the view centre
-            "+": lambda: self.view.zoom_by(1.25),
-            "=": lambda: self.view.zoom_by(1.25),
-            "Ctrl+=": lambda: self.view.zoom_by(1.25),
-            "-": lambda: self.view.zoom_by(1 / 1.25),
-            "Ctrl+-": lambda: self.view.zoom_by(1 / 1.25),
-            # crop to the visible area
-            "V": self.view.crop_to_view,
-            "Space": self.toggle_play,
-            "Ctrl+Return": self.save_view,
-            "Ctrl+Enter": self.save_view,
-            "E": lambda: self.overlay_chk.toggle(),
-            "Ctrl+M": lambda: self.mute_btn.click(),
-        }
-        # pan the view: I J K L (arrows stay on frame stepping), Alt+arrows as aliases;
-        # Shift = half a screen. Ctrl+I J K L nudge the crop 10 px, Ctrl+Shift 1 px.
-        for key, alt, (dx, dy) in (("I", "Up", (0, -1)), ("J", "Left", (-1, 0)), ("K", "Down", (0, 1)), ("L", "Right", (1, 0))):
-            keys[key] = lambda dx=dx, dy=dy: self.view.pan(dx / 8, dy / 8)
-            keys[f"Alt+{alt}"] = keys[key]
-            keys[f"Shift+{key}"] = lambda dx=dx, dy=dy: self.view.pan(dx / 2, dy / 2)
-            keys[f"Alt+Shift+{alt}"] = keys[f"Shift+{key}"]
-            keys[f"Ctrl+{key}"] = lambda dx=dx, dy=dy: self.view.nudge_crop(dx * 10, dy * 10)
-            keys[f"Ctrl+Shift+{key}"] = lambda dx=dx, dy=dy: self.view.nudge_crop(dx, dy)
-        for seq, fn in keys.items():
-            QShortcut(QKeySequence(seq), self, activated=fn)
-
+        self._build_shortcuts()
+        self.set_tool("hand")
         self._set_enabled(False)
         self._mode_changed()
         self._build_menus()
@@ -694,6 +1034,376 @@ class MainWindow(QMainWindow):
             self.load(video)
             if start and self.source:
                 self.goto(self._parse_position(start))
+
+    # -- keyboard -------------------------------------------------------------------
+    def shortcut_table(self) -> list[tuple[str, list[tuple[str, str, object]]]]:
+        """Every shortcut, grouped: (group, [(keys shown, description, slot)]). Drives the QShortcuts and
+        the Help ▸ Keyboard shortcuts sheet, so the two never disagree. First key of each entry is primary."""
+        v = self.view
+        table = [
+            ("Navigate", [
+                ("Right, .", "Next frame", lambda: self.step(1)),
+                ("Left, ,", "Previous frame", lambda: self.step(-1)),
+                ("Shift+Right", "Forward 1 second", lambda: self.step_seconds(1)),
+                ("Shift+Left", "Back 1 second", lambda: self.step_seconds(-1)),
+                ("Ctrl+Right", "Forward 10 seconds", lambda: self.step_seconds(10)),
+                ("Ctrl+Left", "Back 10 seconds", lambda: self.step_seconds(-10)),
+                ("Home", "First frame", lambda: self.goto(0)),
+                ("End", "Last frame", lambda: self.goto(10**9)),
+                ("Space", "Play / pause (pause lands on the exact frame)", self.toggle_play),
+                ("Ctrl+M", "Mute", lambda: self.mute_btn.click()),
+                ("G", "Go to frame number", self._focus_frame),
+                ("Ctrl+G", "Go to time", self._focus_time),
+                ("Alt+Right", "Next annotated or saved frame", lambda: self.jump_mark(1)),
+                ("Alt+Left", "Previous annotated or saved frame", lambda: self.jump_mark(-1)),
+            ]),
+            ("Save", [
+                ("Return, Enter, Ctrl+S", "Save: the crop if drawn, else the whole frame", self.save_smart),
+                ("Shift+Return, Shift+Enter, S", "Save the whole frame (ignore the crop)", self.save_current),
+                ("Ctrl+Return, Ctrl+Enter", "Save exactly the zoomed-in view", self.save_view),
+                ("Shift+S", "Save the crop", self.save_crop),
+                ("E", "Evidence caption on / off", lambda: self.overlay_chk.toggle()),
+            ]),
+            ("Tools", [(TOOL_INFO[t][1], f"{TOOL_NAMES[t]} tool (press again for Hand)", lambda t=t: self.toggle_tool(t))
+                       for t in TOOLS] + [
+                ("V", "Crop to what is on screen", v.crop_to_view),
+                ("Esc", "Cancel drawing · deselect · back to Hand · clear crop", self.escape),
+                ("Delete, Backspace", "Delete the selected mark", self.delete_annotation),
+                ("Ctrl+Z", "Undo the last annotation change", self.undo),
+                ("]", "Bigger: selected text / line width", lambda: self.bump_size(1)),
+                ("[", "Smaller: selected text / line width", lambda: self.bump_size(-1)),
+                ("Ctrl+Shift+I, Ctrl+Shift+J, Ctrl+Shift+K, Ctrl+Shift+L", "Nudge crop 1 px (up, left, down, right)", None),
+                ("Ctrl+I, Ctrl+J, Ctrl+K, Ctrl+L", "Nudge crop 10 px", None),
+            ]),
+            ("View", [
+                ("F", "Fit the frame to the window", v.fit),
+                ("1", "Zoom 1:1 (one screen pixel per source pixel)", lambda: v.set_zoom(1.0)),
+                ("+, =, Ctrl+=", "Zoom in", lambda: v.zoom_by(1.25)),
+                ("-, Ctrl+-", "Zoom out", lambda: v.zoom_by(1 / 1.25)),
+                ("I, J, K, L", "Pan up, left, down, right (Shift: half a screen; Alt+arrows too)", None),
+                ("M", "Magnifier on / off", self.toggle_loupe),
+                ("Shift+], Shift+[", "Magnifier stronger / weaker (or Shift+wheel)", None),
+            ]),
+            ("Pages", [
+                ("Ctrl+1", "Examine", lambda: self.show_page(0)),
+                ("Ctrl+2", "Batch", lambda: self.show_page(1)),
+                ("Ctrl+3", "Metadata", lambda: self.show_page(2)),
+                ("Ctrl+H", "Home", self.go_home),
+                ("Ctrl+O", "Open video", self.open_dialog),
+                ("F1, ?", "This sheet", self.show_shortcuts),
+            ]),
+        ]
+        return table
+
+    def _build_shortcuts(self):
+        for _group, rows in self.shortcut_table():
+            for keys, _desc, fn in rows:
+                if fn is None:
+                    continue
+                for k in keys.split(", "):
+                    QShortcut(QKeySequence(k), self, activated=fn)
+        extra = {"Shift+}": lambda: self.loupe_by(1.25), "Shift+{": lambda: self.loupe_by(1 / 1.25),
+                 "}": lambda: self.loupe_by(1.25), "{": lambda: self.loupe_by(1 / 1.25)}
+        # pan the view: I J K L (arrows stay on frame stepping), Alt+arrows as aliases;
+        # Shift = half a screen. Ctrl+I J K L nudge the crop 10 px, Ctrl+Shift 1 px.
+        for key, alt, (dx, dy) in (("I", "Up", (0, -1)), ("J", "Left", (-1, 0)), ("K", "Down", (0, 1)), ("L", "Right", (1, 0))):
+            extra[key] = lambda dx=dx, dy=dy: self.view.pan(dx / 8, dy / 8)
+            extra[f"Shift+{key}"] = lambda dx=dx, dy=dy: self.view.pan(dx / 2, dy / 2)
+            if alt in ("Up", "Down"):
+                extra[f"Alt+{alt}"] = extra[key]
+                extra[f"Alt+Shift+{alt}"] = extra[f"Shift+{key}"]
+            extra[f"Ctrl+{key}"] = lambda dx=dx, dy=dy: self.view.nudge_crop(dx * 10, dy * 10)
+            extra[f"Ctrl+Shift+{key}"] = lambda dx=dx, dy=dy: self.view.nudge_crop(dx, dy)
+        for seq, fn in extra.items():
+            QShortcut(QKeySequence(seq), self, activated=fn)
+
+    def show_shortcuts(self):
+        html = ["<table cellspacing=0 cellpadding=3>"]
+        for group, rows in self.shortcut_table():
+            html.append(f"<tr><td colspan=2><h3>{group}</h3></td></tr>")
+            for keys, desc, _fn in rows:
+                ks = " &nbsp;or&nbsp; ".join(f"<code>{k}</code>" for k in keys.split(", "))
+                html.append(f"<tr><td style='padding-right:18px'>{ks}</td><td>{desc}</td></tr>")
+        html.append("</table>")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Keyboard shortcuts")
+        dlg.resize(720, 760)
+        tb = QTextBrowser()
+        tb.setHtml("".join(html))
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(tb)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.exec()
+
+    def _opt_button(self, text: str, tip: str = "", slot=None) -> QToolButton:
+        b = QToolButton()
+        b.setText(text)
+        b.setToolTip(tip)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        if slot:
+            b.clicked.connect(slot)
+        return b
+
+    # -- tools and annotations ---------------------------------------------------
+    def set_tool(self, tool: str):
+        if tool != "hand" and not self.source:
+            tool = "hand"
+        self.view.set_tool(tool)
+        self.tool_buttons[tool].setChecked(True)
+        name, (glyph, key, tip) = TOOL_NAMES[tool], TOOL_INFO[tool]
+        self.tool_title.setText(f"<b>{name}</b>")
+        self.tool_title.setToolTip(tip)
+        ann = tool in annotate.KINDS
+        for w in self.crop_opts:
+            w.setVisible(tool == "crop")
+        self.hand_hint.setVisible(tool == "hand")
+        for w in self.ann_opts:
+            w.setVisible(ann)
+        if ann:
+            colored = tool != "blur"
+            for w in [self.color_lbl, *self.swatches.values(), self.more_color]:
+                w.setVisible(colored)
+            for w in (self.width_lbl, self.width_spin):
+                w.setVisible(tool in ("arrow", "ellipse", "rect"))
+            for w in (self.text_edit, self.size_lbl, self.size_spin, self.bg_chk):
+                w.setVisible(tool == "text")
+            self._load_style_controls(self.view.selected_ann() if (a := self.view.selected_ann()) and a["kind"] == tool else None)
+        if tool != "text" and self.text_edit.hasFocus():
+            self.view.setFocus()
+        if self.source:
+            self.statusBar().showMessage(f"{name}: {tip}", 6000)
+
+    def toggle_tool(self, tool: str):
+        self.set_tool("hand" if self.view.tool == tool and tool != "hand" else tool)
+
+    def toggle_crop_mode(self):  # kept for scripts and tests that used the v1.x name
+        self.toggle_tool("crop")
+
+    def _style_for(self, kind: str) -> dict:
+        st: dict = {}
+        if kind in self.tool_colors:
+            st["color"] = self.tool_colors[kind]
+        if kind in ("arrow", "ellipse", "rect"):
+            st["width"] = self.tool_style["width"]
+        if kind == "text":
+            st["size"] = self.tool_style["size"]  # 0 = derive from the box drawn
+            st["background"] = self.tool_style["background"]
+        return st
+
+    def _load_style_controls(self, a: dict | None):
+        """Show the selected mark's style (or the tool defaults) in the options bar."""
+        tool = a["kind"] if a else self.view.tool
+        color = (a or {}).get("color", self.tool_colors.get(tool, "#ff2020"))
+        for c, b in self.swatches.items():
+            b.setChecked(c.lower() == color.lower())
+        for w, key, default in ((self.width_spin, "width", self.tool_style["width"]),
+                                (self.size_spin, "size", self.tool_style["size"] or 36)):
+            w.blockSignals(True)
+            w.setValue(int((a or {}).get(key, default)))
+            w.blockSignals(False)
+        self.bg_chk.blockSignals(True)
+        self.bg_chk.setChecked(bool((a or {}).get("background", self.tool_style["background"])))
+        self.bg_chk.blockSignals(False)
+        self.text_edit.blockSignals(True)
+        self.text_edit.setText((a or {}).get("text", "") if a and a["kind"] == "text" else "")
+        self.text_edit.blockSignals(False)
+
+    def _set_style(self, key: str, value):
+        """An options-bar change: applies to the selected mark (if it has that property) and the tool default."""
+        a = self.view.selected_ann()
+        if key == "color":
+            target = a["kind"] if a else self.view.tool
+            if target in self.tool_colors:
+                self.tool_colors[target] = value
+        else:
+            self.tool_style[key] = value
+        if a is not None and (key in a or (key == "color" and a["kind"] != "blur")):
+            self._push_undo()
+            a[key] = value
+            self.view.refresh()
+            self._annotations_changed()
+
+    def _set_color(self, c: str):
+        self._set_style("color", c)
+        self._load_style_controls(self.view.selected_ann())
+
+    def _pick_color(self):
+        c = QColorDialog.getColor(QColor(self.tool_colors.get(self.view.tool, "#ff2020")), self, "Annotation colour")
+        if c.isValid():
+            self._set_color(c.name())
+
+    def _push_undo(self):
+        self.undo_stack.append((self.index, copy.deepcopy(self.view.anns)))
+        del self.undo_stack[:-200]
+
+    def undo(self):
+        if not self.undo_stack or not self.source:
+            self.statusBar().showMessage("Nothing to undo", 2000)
+            return
+        index, snap = self.undo_stack.pop()
+        if index != self.index:
+            self.goto(index)
+        self.ann_store.setdefault(index, [])[:] = snap
+        self.view.anns = self.ann_store[index]
+        self.view.select(-1)
+        self.view.refresh()
+        self._annotations_changed()
+
+    def _annotations_changed(self):
+        self.ann_list.blockSignals(True)
+        self.ann_list.clear()
+        for a in self.view.anns:
+            self.ann_list.addItem(annotate.describe(a))
+        self.ann_list.setCurrentRow(self.view.selected)
+        self.ann_list.blockSignals(False)
+        self._update_marks()
+        self._update_save_label()
+
+    def _selection_changed(self, i: int):
+        self.ann_list.blockSignals(True)
+        self.ann_list.setCurrentRow(i)
+        self.ann_list.blockSignals(False)
+        a = self.view.selected_ann()
+        if a is not None and a["kind"] != self.view.tool and self.view.tool != "hand":
+            self.set_tool("hand")
+        if a is not None:
+            # show its controls: switch the options bar to its kind without leaving Hand
+            for w in self.ann_opts:
+                w.setVisible(False)
+            self.hand_hint.setVisible(False)
+            colored = a["kind"] != "blur"
+            for w in [self.color_lbl, *self.swatches.values(), self.more_color]:
+                w.setVisible(colored)
+            for w in (self.width_lbl, self.width_spin):
+                w.setVisible("width" in a)
+            for w in (self.text_edit, self.size_lbl, self.size_spin, self.bg_chk):
+                w.setVisible(a["kind"] == "text")
+            self._load_style_controls(a)
+        elif self.view.tool == "hand":
+            for w in self.ann_opts:
+                w.setVisible(False)
+            self.hand_hint.setVisible(True)
+
+    def _edit_text(self):
+        a = self.view.selected_ann()
+        if a is None or a["kind"] != "text":
+            return
+        self._selection_changed(self.view.selected)
+        self.text_edit.setVisible(True)
+        self.text_edit.setFocus()
+        self.text_edit.selectAll()
+
+    def _text_typed(self, text: str):
+        a = self.view.selected_ann()
+        if a is not None and a["kind"] == "text":
+            a["text"] = text
+            self.view.refresh()
+            self._annotations_changed()
+
+    def _text_done(self):
+        a = self.view.selected_ann()
+        if a is not None and a["kind"] == "text" and not a.get("text"):
+            self.view.delete_selected()
+            self.undo_stack.pop() if self.undo_stack else None
+        self.view.setFocus()
+
+    def delete_annotation(self):
+        if not self.view.delete_selected():
+            self.statusBar().showMessage("No mark selected: click one with the Hand tool (H)", 3000)
+
+    def clear_annotations(self):
+        if self.view.anns:
+            self._push_undo()
+            self.view.anns.clear()
+            self.view.select(-1)
+            self.view.refresh()
+            self._annotations_changed()
+
+    def bump_size(self, d: int):
+        """[ / ]: text size of the selected text box, else line width of the selected mark / the tool."""
+        a = self.view.selected_ann()
+        if a is not None and a["kind"] == "text":
+            self.size_spin.setValue(max(6, round(a.get("size", 36) * (1.15 if d > 0 else 1 / 1.15))))
+        elif (a is not None and "width" in a) or self.view.tool in ("arrow", "ellipse", "rect"):
+            self.width_spin.setValue(self.width_spin.value() + d)
+
+    def loupe_by(self, f: float):
+        if self.view.loupe_on:
+            self.view.loupe.factor = max(1.5, min(self.view.loupe.factor * f, 32.0))
+            self.view._update_loupe()
+            self._show_zoom(self.view.zoom())
+
+    def escape(self):
+        if self.view.cancel_drag():
+            return
+        if self.view.selected >= 0:
+            self.view.select(-1)
+        elif self.view.tool != "hand":
+            self.set_tool("hand")
+        else:
+            self.view.set_crop(None)
+
+    def _update_marks(self):
+        marks = {i: MARK_SAVED for i in self.saved_frames}
+        marks.update({i: MARK_ANNOTATED for i, anns in self.ann_store.items() if anns})
+        self.timeline.set_marks(marks)
+
+    def jump_mark(self, direction: int):
+        marks = sorted({i for i, a in self.ann_store.items() if a} | self.saved_frames)
+        target = next((m for m in (marks if direction > 0 else reversed(marks)) if (m - self.index) * direction > 0), None)
+        if target is None:
+            self.statusBar().showMessage("No more annotated or saved frames that way", 2500)
+        else:
+            self.goto(target)
+
+    def _focus_frame(self):
+        self.show_page(0)
+        self.frame_spin.setFocus()
+        self.frame_spin.selectAll()
+
+    def _focus_time(self):
+        self.show_page(0)
+        self.time_edit.setFocus()
+        self.time_edit.selectAll()
+
+    def show_page(self, i: int):
+        if self.source:
+            self.stack.setCurrentWidget(self.pages)
+            self.pages.setCurrentIndex(i)
+
+    def _show_pixel(self, x: int, y: int):
+        img = self.view.image
+        rgb = ""
+        if img is not None and 0 <= x < img.width() and 0 <= y < img.height():
+            c = img.pixelColor(x, y)
+            rgb = f"  RGB {c.red()},{c.green()},{c.blue()}"
+        self.pixel_label.setText(f"px {x},{y}{rgb}")
+        self.ro_px.setText(f"x {x}  y {y}{rgb}")
+
+    def _update_save_label(self):
+        crop = self.view.crop_tuple()
+        n = len(self.view.anns) if self.burn_chk.isChecked() else 0
+        what = "Save crop" if crop else "Save frame"
+        self.save_btn.setText(f"{what}{f' + {n} mark' + ('s' if n > 1 else '') if n else ''}   ⏎")
+
+    def save_smart(self):
+        """Enter / Ctrl+S: the crop if one is drawn, else the whole frame. In a text box, Enter just commits."""
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
+            if fw is self.text_edit:
+                self._text_done()
+            elif fw is self.time_edit:
+                self._time_entered()
+                self.view.setFocus()
+            else:
+                fw.clearFocus()
+                self.view.setFocus()
+            return
+        crop = self.view.crop_tuple()
+        self._save(crop)
 
     # -- welcome and menus ----------------------------------------------------
     def _welcome_page(self) -> QWidget:
@@ -804,6 +1514,8 @@ class MainWindow(QMainWindow):
         h.addAction("Open &demo clip (16:9)", lambda: self.open_demo("landscape"))
         h.addAction("Open demo clip (&portrait)", lambda: self.open_demo("portrait"))
         h.addSeparator()
+        ks = h.addAction("&Keyboard shortcuts\tF1", self.show_shortcuts)
+        ks.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
         h.addAction("&About", self.show_about)
         self._refresh_recent()
 
@@ -820,7 +1532,7 @@ class MainWindow(QMainWindow):
             self._refresh_recent()
             return
         if self.source and self.source.path.resolve() == Path(path).resolve():
-            self.stack.setCurrentWidget(self.view)
+            self.stack.setCurrentWidget(self.pages)
             return
         entry = recent.get("clips", path)
         self.load(path)
@@ -907,15 +1619,20 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(
             f"{info.path.name} — {info.width}×{info.height}, {core.format_timecode(info.duration_s)} — Video Frame Extractor"
         )
-        self.stack.setCurrentWidget(self.view)
+        self.stack.setCurrentWidget(self.pages)
+        self.pages.setCurrentIndex(0)
         self.view.image = None  # reset crop for the new clip
+        self.ann_store, self.undo_stack, self.saved_frames = {}, [], set()
+        self._rec = src.recorded_at()
         self._set_enabled(True)
         self.index = -1
         self.goto(0)
-        self._aspect_changed(self.aspect_combo.currentText())
+        self._aspect_from_buttons()
         self._update_out_label()
         self._update_count()
-        self._fill_metadata()
+        self._update_marks()
+        self.meta_page.set_source(src)
+        self.view.setFocus()
         if self.project:
             projects.set_last_clip(self.project, src.path)
         if recent.get("clips", src.path) is None:
@@ -925,7 +1642,8 @@ class MainWindow(QMainWindow):
         self._refresh_recent()
 
     def _set_enabled(self, on: bool):
-        for w in (self.timeline, self.frame_spin, self.time_edit, self.save_btn, self.run_btn, self.crop_btn, self.play_btn):
+        for w in (self.timeline, self.frame_spin, self.time_edit, self.save_btn, self.save_full_btn, self.save_view_btn,
+                  self.run_btn, self.play_btn, *self.tool_buttons.values()):
             w.setEnabled(on)
 
     # -- navigation --------------------------------------------------------
@@ -1018,7 +1736,10 @@ class MainWindow(QMainWindow):
             return
         self.index = index
         self._frame = frame
-        self.view.set_image(bgr_to_qimage(frame))
+        if self.view._drag:
+            self.view.cancel_drag()
+        self.view.show_frame(frame, self.ann_store.setdefault(index, []))
+        self._annotations_changed()
         self._show_position(index)
 
     def _show_position(self, index: int):
@@ -1026,7 +1747,16 @@ class MainWindow(QMainWindow):
         self.frame_spin.blockSignals(True)
         self.frame_spin.setValue(index)
         self.frame_spin.blockSignals(False)
-        self.time_edit.setText(core.format_timecode(self.source.frame_to_seconds(index)))
+        t = self.source.frame_to_seconds(index)
+        self.time_edit.setText(core.format_timecode(t))
+        self.ro_frame.setText(f"{index} / {max(self.source.info.frame_count - 1, 0)}")
+        self.ro_time.setText(core.format_timecode(t))
+        if self._rec:
+            at = (self._rec[0] + timedelta(seconds=t)).astimezone()
+            self.ro_rec.setText(f"{at:%Y-%m-%d}\n{at:%H:%M:%S.%f}"[:-3] + f" {at:%z}")
+            self.ro_rec.setToolTip(f"Recording start + {t:.3f} s. Start from: {self._rec[1]}")
+        else:
+            self.ro_rec.setText("no recording time in metadata")
 
     def step(self, n: int):
         self.goto(self.index + n)
@@ -1073,27 +1803,29 @@ class MainWindow(QMainWindow):
         self.zoom_label.setText(text)
 
     # -- crop --------------------------------------------------------------
-    def toggle_crop_mode(self):
-        if not self.source:
-            return
-        on = not self.view.crop_mode
-        self.view.set_crop_mode(on)
-        self.crop_btn.setChecked(on)
-        self.statusBar().showMessage("Crop: drag on the image to draw, drag inside to move, C to finish" if on else "", 5000)
+    def _choose_ratio(self, name: str):
+        self._ratio_name = name
+        self.aspect_ratio.setText(f"{name} ▾")
+        self.aspect_ratio.setChecked(True)
+        self._aspect_from_buttons()
 
-    def _aspect_changed(self, name: str):
-        preset = core.ASPECT_PRESETS.get(name)
-        if preset == "clip":
+    def _aspect_from_buttons(self):
+        """Free / Clip / a fixed ratio, from the toggle buttons in the crop options bar (T-12)."""
+        if self.aspect_clip.isChecked():
             preset = (self.source.info.width, self.source.info.height) if self.source else None
+        elif self.aspect_ratio.isChecked():
+            preset = core.ASPECT_PRESETS[self._ratio_name]
+        else:
+            preset = None
         self.view.set_aspect(preset)
 
     def _crop_changed(self, crop):
-        self.save_crop_btn.setEnabled(crop is not None)
         if crop is None:
-            self.crop_label.setText("No crop. Press C, then drag on the image.")
+            self.crop_label.setText("No crop: drag on the image")
         else:
             x, y, w, h = crop
-            self.crop_label.setText(f"{w}×{h} px at ({x}, {y})")
+            self.crop_label.setText(f"<b>{w}×{h}</b> px at ({x}, {y})")
+        self._update_save_label()
 
     # -- output ------------------------------------------------------------
     def _out_dir(self, mode: str) -> Path:
@@ -1149,13 +1881,17 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Saving… (hashing source on first save)")
         QApplication.processEvents()
         try:
+            anns = [a for a in self.view.anns if a["kind"] != "text" or a.get("text")] if self.burn_chk.isChecked() else None
             path = core.save_single(self.source, self.index, self._out_dir("manual"), self.format_combo.currentText(),
-                                    crop, overlay=self.overlay_chk.isChecked())
+                                    crop, overlay=self.overlay_chk.isChecked(), annotations=anns or None)
         except Exception as exc:
             QMessageBox.critical(self, "Save failed", str(exc))
             return
         what = "crop of frame" if crop else "frame"
-        self.statusBar().showMessage(f"Saved {what} {self.index} → {path}", 8000)
+        marks = f" with {len(anns)} mark{'s' if len(anns) > 1 else ''}" if anns else ""
+        self.statusBar().showMessage(f"Saved {what} {self.index}{marks} → {path}", 8000)
+        self.saved_frames.add(self.index)
+        self._update_marks()
         if self.project:  # the project card shows the latest extraction
             img = cv2.imread(str(path))
             thumb = recent.write_thumb(self.project, img) if img is not None else None
@@ -1211,55 +1947,6 @@ class MainWindow(QMainWindow):
             self.settings.base_folder = d
             projects.save_settings(self.settings)
             self._refresh_recent()
-
-    # -- metadata tab -------------------------------------------------------------
-    def _fill_metadata(self):
-        t = self.meta_tree
-        t.clear()
-        src = self.source
-        info, probe = src.info, src.probe()
-        fmt = probe.get("format", {})
-        video = next((st for st in probe.get("streams", []) if st.get("codec_type") == "video"), {})
-        audio = next((st for st in probe.get("streams", []) if st.get("codec_type") == "audio"), None)
-        rotation = next((sd.get("rotation") for sd in video.get("side_data_list", []) if "rotation" in sd), None)
-        rec = src.recorded_at()
-        size = src.path.stat().st_size
-        summary = QTreeWidgetItem(t, ["Summary"])
-        rows = [
-            ("File", src.path.name), ("Folder", str(src.path.parent)),
-            ("Size", f"{size / 1e6:.1f} MB ({size:,} bytes)"),
-            ("Duration", core.format_timecode(float(fmt.get("duration", info.duration_s)))),
-            ("Resolution", f"{info.width}×{info.height} as displayed"),
-            ("Stored as", f"{video.get('width', '?')}×{video.get('height', '?')}, rotation {rotation if rotation is not None else 'none'}"),
-            ("Frame rate", f"{info.fps:.3f} fps, {core.frame_rate_mode(probe)}"),
-            ("Frames", str(info.frame_count)),
-            ("Video codec", f"{video.get('codec_name', '?')} {video.get('profile', '')} {video.get('pix_fmt', '')}".strip()),
-            ("Bitrate", f"{int(fmt['bit_rate']) / 1e6:.1f} Mb/s" if fmt.get("bit_rate") else "?"),
-            ("Audio", f"{audio.get('codec_name')} {audio.get('sample_rate', '?')} Hz, {audio.get('channels', '?')} ch" if audio else "none"),
-            ("Recording start", f"{rec[0].astimezone():%Y-%m-%d %H:%M:%S %z} ({rec[1]})" if rec else "not in metadata"),
-            ("SHA-256", "computing…"),
-        ]
-        for k, v in rows:
-            QTreeWidgetItem(summary, [k, v]).setToolTip(1, v)
-        self._sha_item = summary.child(summary.childCount() - 1)
-        for title, tags in [("Format tags", fmt.get("tags", {}))] + [
-            (f"Stream {st.get('index')} ({st.get('codec_type')})", {**{k: v for k, v in st.items() if not isinstance(v, (dict, list))}, **st.get("tags", {})})
-            for st in probe.get("streams", [])
-        ]:
-            node = QTreeWidgetItem(t, [title])
-            for k, v in tags.items():
-                QTreeWidgetItem(node, [k, str(v)]).setToolTip(1, str(v))
-        summary.setExpanded(True)
-        self.sha_timer.start()
-
-    def _poll_sha(self):
-        if self.source and self.source._sha.done():
-            self.sha_timer.stop()
-            try:
-                self._sha_item.setText(1, self.source.sha256())
-                self._sha_item.setToolTip(1, self.source.sha256())
-            except Exception as exc:  # file vanished, etc.
-                self._sha_item.setText(1, f"failed: {exc}")
 
     def save_current(self):
         self._save(None)
